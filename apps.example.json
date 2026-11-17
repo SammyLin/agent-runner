@@ -1,0 +1,21 @@
+{
+  "myapp": {
+    "name": "My App",
+    "linear_project": "My App",
+    "repo_dir": "/Users/you/code/myapp",
+    "worktree_prefix": "/Users/you/code/myapp-",
+    "github": "you/myapp",
+    "release_card": "ABC-1",
+    "work_notes": "- iOS：`xcodebuild test`。Android：`./gradlew test assembleDebug`。\n- 截圖：iOS 模擬器、Android 模擬器。",
+    "release_steps": "   - 版本號：iOS CURRENT_PROJECT_VERSION、Android versionCode 各加一。\n   - iOS：跑 `ios/release.sh` 上傳 TestFlight。\n   - Android：bundleRelease 上傳 Play alpha 軌。",
+    "release_rules": "- **不用問：** 上傳 TestFlight、Play alpha 軌。\n- **一定要問：** 送審、正式版、正式環境部署、資料庫 migration。"
+  },
+  "mysite": {
+    "name": "My Site",
+    "linear_project": "My Site",
+    "repo_dir": "/Users/you/code/mysite",
+    "worktree_prefix": "/Users/you/code/mysite-",
+    "github": "you/mysite",
+    "work_notes": "- 跑 `npm test` 和 `npm run build`。\n- 截圖：`npm run dev` 後用瀏覽器截圖。"
+  }
+}

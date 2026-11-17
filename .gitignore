@@ -1,0 +1,9 @@
+# 個人設定與執行紀錄：只留在本機
+config.env
+apps.json
+prompts.local/
+state/
+logs/
+__pycache__/
+*.bak*
+.DS_Store
