@@ -297,6 +297,21 @@ def tick():
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
             notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
+        # 截圖直接上傳到 Discord（private repo 的 GitHub raw 連結在 Discord 看得到，
+        # 但沒權限的人看到的是 404）
+        shots = re.findall(r"^SHOT:\s*(\S+)", result, flags=re.M)
+        if shots and thread_id:
+            shot_files = []
+            for s in shots:
+                p = Path(s).expanduser()
+                if not p.is_absolute():
+                    p = Path(app["repo_dir"]) / s
+                if p.exists():
+                    shot_files.append(str(p))
+                else:
+                    log(f"  找不到截圖：{s}")
+            if shot_files:
+                notify_mod.upload_images(shot_files, thread_id, "🖼 截圖")
 
 
 

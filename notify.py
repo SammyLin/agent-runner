@@ -8,6 +8,7 @@ token 沒設就整個跳過，不影響 runner。
 這個模組被 runner.py import，所以 CFG 與 log() 從 runner.py 拿。
 """
 import json
+import os
 import subprocess
 
 API = "https://discord.com/api/v10"
@@ -98,5 +99,57 @@ def notify_thread(text, thread_id):
         runner.log(f"Discord 討論串訊息已送出：{text[:60]}")
         return True
     runner.log(f"Discord 討論串訊息失敗 HTTP {code}：{body[:120]}")
+    return False
+
+
+def upload_images(files, thread_id, text=""):
+    """把圖片直接上傳到 Discord 討論串。
+
+    為什麼不用 GitHub raw URL：Sammy 的 repo 是 private，
+    無 token 的 raw.githubusercontent.com 對 private repo 一律 404，
+    所以 PR 裡的圖 GitHub 自己看得到，Discord 裡看不到。
+    直接上傳到 Discord 才看得到。
+
+    用法：files = ["a.png", "b.png"]
+    """
+    import runner
+    if not thread_id or not files:
+        return False
+    token = _cfg("DISCORD_NOTIFY_TOKEN")
+    if not token:
+        runner.log("Discord 上傳略過：沒有 token")
+        return False
+    payload = json.dumps({"content": text[:1900]}) if text else json.dumps({})
+    cmd = ["curl", "-s", "-o", "-", "-w", "\n%{http_code}", "-X", "POST",
+           f"{API}/channels/{thread_id}/messages",
+           "-H", f"Authorization: Bot {token}",
+           "-F", f"payload_json={payload};type=application/json"]
+    for i, f in enumerate(files):
+        if not os.path.exists(f):
+            runner.log(f"Discord 上傳略過：找不到檔案 {f}")
+            continue
+        cmd += ["-F", f"files[{i}]=@{f}"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        runner.log(f"Discord 上傳例外（已忽略）：{e}")
+        return False
+    out = p.stdout or ""
+    if "\n" not in out:
+        runner.log(f"Discord 上傳失敗：{out[:120]}")
+        return False
+    body, code = out.rsplit("\n", 1)
+    try:
+        code = int(code.strip())
+    except ValueError:
+        code = 0
+    if code in (200, 201):
+        try:
+            n = len(json.loads(body).get("attachments", []))
+        except Exception:
+            n = 0
+        runner.log(f"Discord 圖片已上傳（{n} 張）到 thread {thread_id}")
+        return True
+    runner.log(f"Discord 上傳失敗 HTTP {code}：{body[:150]}")
     return False
 
