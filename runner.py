@@ -132,6 +132,7 @@ def app_vars(app):
     return {
         "APP": json.dumps(public, ensure_ascii=False),
         "APP_KEY": app["key"],
+        "REPO_DIR": app["repo_dir"],
         "WORKTREE_PREFIX": app["worktree_prefix"],
         "RELEASE_CARD": app.get("release_card", ""),
         "APP_WORK_NOTES": app.get("work_notes", "照 repo 的 CLAUDE.md 和慣例建置、測試。"),
@@ -328,8 +329,9 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None):
     # 用 bash -lc 包起來：rex 預設不經 shell 解析，直接給字串會 exit 127
     inner = " ".join(shlex.quote(a) for a in args)
     script = f"{inner} > {shlex.quote(str(out_file))} 2>&1"
-    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "--wait", "--",
-           "bash", "-lc", script]
+    # -c 很重要：rex session 會沿用上一次的 cwd，不指定的話 codex 會跑在錯的目錄
+    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
+           "--wait", "--", "bash", "-lc", script]
     try:
         p = subprocess.run(cmd, cwd=workdir, env=run_env(), capture_output=True,
                            text=True, timeout=timeout)
