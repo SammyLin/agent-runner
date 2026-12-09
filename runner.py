@@ -316,6 +316,65 @@ def linear_cards_by_state(state_name):
     return out
 
 
+def linear_owner_replies(projects):
+    """找「負責人在 runner 最後一次留言之後又回覆了」的卡。
+
+    情境：runner 做完了加「待審」標籤等你看；你在卡上留言說「繼續做」，
+    但卡片還是「待審」標籤，checker 會一直跳過它——卡就永遠卡住了。
+
+    判斷：留言裡有 runner 的「🤖 開始做了」，而且之後還有非 🤖 的留言
+    （那就是你的回覆），而且卡片現在是 Todo + 有「待審」標籤。
+    這樣的卡要移除「待審」，讓它重新排隊。
+
+    為什麼看留言而不看狀態：卡被改回 Todo 是你手動做的，
+    但「待審」標籤還在，這就是漏接的來源。
+    """
+    tid = linear_team_id()
+    if not tid:
+        return []
+    r = linear_api(
+        """query($tid:String!){
+             team(id:$tid){
+               issues(filter:{state:{type:{eq:"unstarted"}}},first:100){
+                 nodes{ identifier title state{ name } project{ name }
+                        labels{ nodes{ name } }
+                        comments(first:50){ nodes{ body createdAt } } }
+               }
+             }
+           }""",
+        {"tid": tid})
+    if r.get("errors"):
+        return []
+    data = r.get("data") or {}
+    team = (data.get("team") or {}) if isinstance(data, dict) else {}
+    issues = ((team.get("issues") or {}).get("nodes") or [])
+    proj_names = set(projects)
+    out = []
+    for it in issues:
+        pname = ((it.get("project") or {}).get("name")) or ""
+        if pname not in proj_names:
+            continue
+        labels = [n.get("name") for n in ((it.get("labels") or {}).get("nodes") or [])]
+        if CFG.get("REVIEW_LABEL") not in labels:
+            continue  # 沒有待審 = 不需要解鎖
+        comments = (it.get("comments") or {}).get("nodes") or []
+        # 找出 runner 最後一次「開始做了」的時間
+        last_claim = ""
+        for c in comments:
+            if "開始做了" in (c.get("body") or ""):
+                last_claim = c.get("createdAt") or ""
+        if not last_claim:
+            continue
+        # 之後有非 🤖 的留言 = 負責人回覆了
+        replied = [c for c in comments
+                   if (c.get("createdAt") or "") > last_claim
+                   and not (c.get("body") or "").lstrip().startswith("🤖")]
+        if replied:
+            out.append({"id": it.get("identifier"), "project": pname,
+                        "title": it.get("title"), "reply": replied[-1].get("body")})
+    return out
+
+
 def linear_todo_cards(projects):
     """直接查 Linear：指定 project 裡狀態是 Todo 的卡。
 
@@ -425,6 +484,31 @@ def summarize_codex(chunk):
     return cmd[:180]
 
 
+def rex_cleanup_old_blocks(session_label):
+    """關掉上一輪留下的 codex block，避免 rex 視窗愈開愈多。
+
+    每輪都新開一個 block 看得見 codex 做事，但不清掉的話幾輪之後
+    rex 的 session 會塞滿空視窗，負責人反而找不到當前那一輪。
+    """
+    try:
+        out = subprocess.run(["rex", "api", "call", "-s", session_label, "session.list_blocks"],
+                             capture_output=True, text=True, timeout=30).stdout
+        data = json.loads(out)
+    except Exception:
+        return
+    for b in (data.get("blocks") or []):
+        label = b.get("label") or ""
+        if not label.startswith("codex "):
+            continue
+        bid = b.get("block_id")
+        if not bid:
+            continue
+        subprocess.run(["rex", "api", "call", "-s", session_label, "block.close",
+                        json.dumps({"block_id": bid})],
+                       capture_output=True, text=True, timeout=30)
+        log(f"  已關掉舊的 rex block：{label}")
+
+
 def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
     """透過 rex 跑 Codex 做事。
 
@@ -445,14 +529,24 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=No
     args += [prompt]
     # 用 bash -lc 包起來：rex 預設不經 shell 解析，直接給字串會 exit 127
     inner = " ".join(shlex.quote(a) for a in args)
-    script = f"{inner} > {shlex.quote(str(out_file))} 2>&1"
+    # tee 而不是 >：輸出同時進檔案（runner 要讀結論）也留在 rex 的終端機裡
+    # （負責人在 rex 看得到 codex 正在做什麼）。只用 > 的話 rex 視窗是空的，
+    # 等於把工作搬到看不見的地方。
+    # pipefail 一定要加：管線的 exit code 預設是最後一個指令（tee）的，
+    # 不加的話 codex 失敗也會回 0，runner 會以為成功。
+    script = f"set -o pipefail; {inner} 2>&1 | tee {shlex.quote(str(out_file))}"
     # -c 很重要：rex session 會沿用上一次的 cwd，不指定的話 codex 會跑在錯的目錄
+    # --keep-open：block 結束後不關掉，負責人回頭還看得到 codex 做了什麼
     cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
-           "--wait", "--", "bash", "-lc", script]
+           "--wait", "--keep-open", "--label", f"codex {tag}",
+           "--", "bash", "-lc", script]
     # 進度回報：背景執行緒盯著輸出檔，有新動作就報到討論串
     stop_flag = threading.Event()
     watcher = None
+    session_label = CFG.get("REX_SESSION", "agent-runner")
     if thread_id:
+        # 上一輪的 block 先關掉，rex 視窗不會愈開愈多
+        rex_cleanup_old_blocks(session_label)
         watcher = threading.Thread(target=_codex_progress,
                                    args=(out_file, thread_id, stop_flag, tag), daemon=True)
         watcher.start()
