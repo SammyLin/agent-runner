@@ -17,6 +17,7 @@ import re
 import shlex
 import subprocess
 import threading
+import time
 import sys
 from pathlib import Path
 
@@ -534,7 +535,12 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=No
     # 等於把工作搬到看不見的地方。
     # pipefail 一定要加：管線的 exit code 預設是最後一個指令（tee）的，
     # 不加的話 codex 失敗也會回 0，runner 會以為成功。
-    script = f"set -o pipefail; {inner} 2>&1 | tee {shlex.quote(str(out_file))}"
+    # 啟動前先確認 cwd 讀得到。磁碟斷線時 git rev-parse 會逾時回 False，
+    # 但 codex 本身不會那麼客氣——它會卡在讀不到的目錄裡不動。
+    # 在腳本開頭自己再擋一次，失敗就立刻結束，不會卡住整輪。
+    guard = (f"cd {shlex.quote(str(workdir))} || exit 90; "
+             f"ls -d . >/dev/null 2>&1 || exit 91; ")
+    script = f"set -o pipefail; {guard}{inner} 2>&1 | tee {shlex.quote(str(out_file))}"
     # -c 很重要：rex session 會沿用上一次的 cwd，不指定的話 codex 會跑在錯的目錄
     # --keep-open：block 結束後不關掉，負責人回頭還看得到 codex 做了什麼
     cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
@@ -551,19 +557,57 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=No
                                    args=(out_file, thread_id, stop_flag, tag), daemon=True)
         watcher.start()
     try:
-        p = subprocess.run(cmd, cwd=workdir, env=run_env(), capture_output=True,
-                           text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        p = subprocess.Popen(cmd, cwd=workdir, env=run_env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except Exception as e:
         stop_flag.set()
-        log(f"[{tag}] rex/codex 逾時 {timeout}s")
-        # 逾時但可能已經寫了部分輸出，讀看看
-        return out_file.read_text(errors="replace") if out_file.exists() else None
-    finally:
-        stop_flag.set()
+        log(f"[{tag}] rex 啟動失敗：{e}")
+        return None
+    # watchdog：rex 可能是壞掉的（磁碟斷線時它會安靜地卡住不動）。
+    # 給它一段靜默上限，超過就殺掉，不讓整輪 tick 卡在這裡。
+    # 上限比「沒有新輸出就報存活」長很多，避免誤殺正在跑長 build 的情況。
+    stall_limit = int(CFG.get("REX_STALL_LIMIT_SEC", 900))
+    deadline = time.time() + timeout
+    killed_for_stall = False
+    last_size = -1
+    last_change = time.time()
+    while True:
+        try:
+            p.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if time.time() > deadline:
+            log(f"[{tag}] rex/codex 逾時 {timeout}s，殺掉")
+            p.kill()
+            killed_for_stall = True
+            break
+        # 輸出檔太久沒動 = rex 卡住了
+        try:
+            size = out_file.stat().st_size
+        except OSError:
+            size = 0
+        now = time.time()
+        if size != last_size:
+            last_size = size
+            last_change = now
+        elif now - last_change > stall_limit:
+            log(f"[{tag}] rex 輸出 {stall_limit}s 沒動過，判定卡住，殺掉")
+            p.kill()
+            killed_for_stall = True
+            break
+    try:
+        stdout, stderr = p.communicate(timeout=20)
+    except Exception:
+        stdout, stderr = "", ""
+    stop_flag.set()
     body = out_file.read_text(errors="replace") if out_file.exists() else ""
     if not body:
-        body = (p.stdout or "") + "\n" + (p.stderr or "")
-    log(f"[{tag}] rex/codex exit={p.returncode} 輸出 {len(body)} 字 → {out_file.name}")
+        body = (stdout or "") + "\n" + (stderr or "")
+    code = p.returncode if p.returncode is not None else -1
+    log(f"[{tag}] rex/codex exit={code} 輸出 {len(body)} 字 → {out_file.name}")
+    if killed_for_stall:
+        return None
     return body
 
 
@@ -811,6 +855,12 @@ def tick():
         log("沒事")
         return
     for app, item in items[: int(CFG["MAX_ITEMS_PER_TICK"])]:
+        # 磁碟不可達就跳過這張卡。不能只在前面跳過 app：
+        # 新卡是從 Linear 撿的，會撿到壞磁碟上那個 project 的卡，
+        # 然後 rex 就在讀不到的目錄裡卡住（實測卡了 4 分鐘）。
+        if not repo_reachable(app):
+            log(f"⚠️ 略過 {app['name']} 的工作：repo 讀不到（磁碟可能斷線）")
+            continue
         log(f"處理 {app['name']}：{item}")
         # 每張卡開一個 Discord 討論串，後續回報都集中在那個串裡
         # 卡號可能出現在 item 文字裡（"Linear OTT-276"），
