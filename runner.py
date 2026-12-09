@@ -18,7 +18,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from notify import notify, notify_thread
+from notify import notify_thread
+import importlib
+notify_mod = importlib.import_module("notify")
 
 HOME = Path(__file__).resolve().parent
 STATE = HOME / "state"
@@ -276,7 +278,7 @@ def tick():
         if card_id:
             thread_id = thread_for(app, card_id)
             if not thread_id:
-                thread_id = notify.open_thread(f"{app['name']} {card_id}")
+                thread_id = notify_mod.open_thread(f"{app['name']} {card_id}")
                 if thread_id:
                     remember_thread(app, card_id, thread_id)
         notify_thread(f"🚀 開始做：{app['name']} — {item}", thread_id)
