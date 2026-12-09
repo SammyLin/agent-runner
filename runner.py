@@ -167,9 +167,29 @@ def linear_cmd(args, timeout=60):
 
 
 def linear_set_state(card_id, state):
-    """把 Linear 卡改成某個狀態。"""
-    ok, out = linear_cmd(["issue", "update", card_id, "--state", state])
-    log(f"  Linear {card_id} → {state}：{'OK' if ok else out.strip()[:120]}")
+    """把 Linear 卡改成某個狀態（走 API，要 state id 不是名稱）。
+
+    為什麼不用 CLI：CLI 要 name 轉 id 的步驟容易踩到，而且拿不到回饋細節。
+    GraphQL 直接查 states 拿 id 再 issueUpdate，錯了會回明確錯誤。
+    """
+    if not card_id:
+        return False
+    tid = linear_team_id()
+    r = linear_api(f"""query {{ team(id:"{tid}"){{ states{{ nodes{{ id name }} }} }} }}""")
+    data = r.get("data") or {}
+    nodes = ((data.get("team") or {}).get("states") or {}).get("nodes", []) if isinstance(data, dict) else []
+    by_name = {n["name"]: n["id"] for n in nodes}
+    sid = by_name.get(state)
+    if not sid:
+        log(f"  ⚠️ 找不到狀態 {state}（現有：{sorted(by_name)}）")
+        return False
+    u = linear_api(
+        """mutation($id:String!,$sid:String!){ issueUpdate(id:$id,input:{stateId:$sid}){success} }""",
+        {"id": card_id, "sid": sid})
+    ud = u.get("data") or {}
+    upd = (ud.get("issueUpdate") or {}) if isinstance(ud, dict) else {}
+    ok = bool(upd.get("success"))
+    log(f"  Linear {card_id} → {state}：{'OK' if ok else str(u.get('errors'))[:150]}")
     return ok
 
 
@@ -227,11 +247,23 @@ def linear_labels(card_id, add=None, remove=None):
         log(f"  ⚠️ 找不到標籤 {missing}（現有：{sorted(by_name)[:10]}...）")
     if not add_ids and not rm_ids:
         return False
+    # labelIds 是「整組取代」不是「新增」，所以要先讀現有的再 union，
+    # 直接傳新加的會把卡上原有的標籤清光（iOS、Feature 之類的就掉了）。
+    cur = linear_api("""query($id:String!){ issue(id:$id){ labelIds } }""", {"id": card_id})
+    cd = cur.get("data") or {}
+    cur_ids = ((cd.get("issue") or {}).get("labelIds") or []) if isinstance(cd, dict) else []
+    final = list(cur_ids)
+    for i in add_ids:
+        if i not in final:
+            final.append(i)
+    for i in rm_ids:
+        if i in final:
+            final.remove(i)
     r = linear_api(
-        """mutation($id:String!,$add:[String!],$rm:[String!]){
-             issueUpdate(id:$id,input:{labelIds:$add,removeLabelIds:$rm}){success}
+        """mutation($id:String!,$add:[String!]){
+             issueUpdate(id:$id,input:{labelIds:$add}){success}
            }""",
-        {"id": card_id, "add": add_ids, "rm": rm_ids})
+        {"id": card_id, "add": final})
     data = r.get("data") or {}
     upd = (data.get("issueUpdate") or {}) if isinstance(data, dict) else {}
     ok = bool(upd.get("success"))
@@ -249,6 +281,39 @@ def linear_team_id():
         if t.get("name") == want or t.get("key") == want:
             return t["id"]
     return None
+
+
+def linear_cards_by_state(state_name):
+    """查 Otto 裡某個狀態的卡（用於孤兒復原）。"""
+    tid = linear_team_id()
+    if not tid:
+        return []
+    r = linear_api(
+        """query($tid:String!){
+             team(id:$tid){
+               issues(first:100, filter:{ state:{ name:{ eq:"__STATE__" } } }){
+                 nodes{ identifier title state{ name }
+                        labels{ nodes{ name } }
+                        comments(first:30){ nodes{ body } } }
+               }
+             }
+           }""".replace("__STATE__", state_name),
+        {"tid": tid})
+    if r.get("errors"):
+        log(f"⚠️ Linear 查 {state_name} 失敗：{str(r['errors'])[:150]}")
+        return []
+    data = r.get("data") or {}
+    team = (data.get("team") or {}) if isinstance(data, dict) else {}
+    nodes = ((team.get("issues") or {}).get("nodes") or [])
+    out = []
+    for n in nodes:
+        bodies = [c.get("body") or "" for c in ((n.get("comments") or {}).get("nodes") or [])]
+        # runner 接手時一定會留「🤖 開始做了」，這是認領標記
+        claimed = any("開始做了" in b for b in bodies)
+        out.append({"id": n.get("identifier"), "title": n.get("title"),
+                    "claimed": claimed,
+                    "labels": [x.get("name") for x in ((n.get("labels") or {}).get("nodes") or [])]})
+    return out
 
 
 def linear_todo_cards(projects):
@@ -553,10 +618,69 @@ def repo_reachable(app, timeout=15):
         return False
 
 
+def card_has_open_pr(card_id):
+    """這張卡有沒有已經開好的 PR（分支名帶卡號）。"""
+    key = (card_id or "").lower()
+    if not key:
+        return None
+    for app in APPS.values():
+        prs = gh_json(["pr", "list", "-R", app["github"], "--state", "open",
+                       "--search", f"head:{key}-", "--json", "number,url,headRefName"]) or []
+        for p in prs:
+            return p
+    return None
+
+
+def recover_orphans():
+    """把上次中斷的卡退回 Todo。
+
+    情境：runner 被殺、機器重開、磁碟斷線——卡停在 In Progress，
+    但其實沒有人在做。下次 tick 只會撿 Todo 的卡，這張就永遠卡住。
+
+    判斷孤兒的三個條件（缺一不可，避免誤傷不是 runner 管的卡）：
+      1. state 是 In Progress
+      2. 沒有「待審」標籤（有 = 上一輪做完了等人看）
+      3. 卡片留言裡有「🤖 開始做了」（= 確定是 runner 接過的）
+    這張卡沒有正在跑的 codex 行程，才算孤兒。
+
+    復原方式看情況：已經有開好的 PR → 進 In Review 等你看；
+    沒有 PR（真的中斷了）→ 退回 Todo 重新排隊。
+    """
+    running = set()
+    try:
+        p = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True, timeout=15)
+        for line in p.stdout.splitlines():
+            m = re.search(r"(?i)\bott[-_]?(\d+)\b", line)
+            if m and ("codex exec" in line or "runner.py" in line or "rex run" in line):
+                running.add(f"OTT-{m.group(1)}")
+    except Exception:
+        pass
+
+    for card in linear_cards_by_state("In Progress"):
+        cid = card["id"]
+        if cid in running:
+            continue
+        if CFG.get("REVIEW_LABEL") in (card.get("labels") or []):
+            continue  # 有待審 = 上一輪做完了等人看，不是孤兒
+        if not card.get("claimed"):
+            continue  # 沒有 runner 的「開始做了」留言 = 不是 runner 的卡，不動
+        pr = card_has_open_pr(cid)
+        if pr:
+            log(f"  復原 {cid}：PR #{pr['number']} 已開，卡卻停在 In Progress → In Review")
+            linear_set_state(cid, "In Review")
+            linear_labels(cid, add=[CFG["REVIEW_LABEL"]])
+            linear_comment(cid, f"🤖 PR 已開：{pr['url']}\n上次的流程中斷了但 PR 還在，已移到 In Review 等你看。")
+        else:
+            log(f"  復原 {cid}：In Progress 但沒有人在做、也沒有 PR，退回 Todo")
+            linear_set_state(cid, "Todo")
+            linear_comment(cid, "🤖 上次處理中斷了，已退回 Todo 重新排隊")
+
+
 def tick():
     lk = lock_or_exit()
     if not workspace_ready():
         return
+    recover_orphans()
     items = []
     for app in APPS.values():
         # 磁碟不可達就跳過這個 app，不要卡住整輪
@@ -632,16 +756,22 @@ def tick():
             notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
                 linear_labels(card_id, add=[CFG["BLOCKED_LABEL"]])
+                linear_set_state(card_id, "Todo")
+                linear_comment(card_id, "🤖 這次沒做完，已退回 Todo 等下次接手")
         elif blocked:
             # 做到決策關卡就停：等人點頭，不越關。
             notify_thread(f"⏸️ 等負責人點頭：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
                 linear_labels(card_id, add=[CFG["BLOCKED_LABEL"], CFG["REVIEW_LABEL"]])
+                linear_set_state(card_id, "In Review")
+                linear_comment(card_id, "🤖 做到決策關卡停下來了，等你點頭")
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
             notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
             if card_id:
                 linear_labels(card_id, add=[CFG["REVIEW_LABEL"]])
+                # PR 開了就要進 In Review，卡留在 In Progress 會看起來像還在跑
+                linear_set_state(card_id, "In Review" if pr_url else "Done")
                 if pr_url:
                     linear_comment(card_id, f"🤖 PR：{pr_url}\n{last}")
         # 截圖直接上傳到 Discord（private repo 的 GitHub raw 連結在 Discord 看得到，

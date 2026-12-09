@@ -90,10 +90,16 @@ def notify(text, channel=None, token=None):
 
 
 def notify_thread(text, thread_id):
-    """把文字貼到某個討論串。失敗只記錄。"""
+    """把文字貼到某個討論串。失敗只記錄。
+
+    為什麼沒有 thread_id 時不退回頻道：退回頻道會讓每張卡的進度都混在主頻道，
+    Sammy 在 3mi-dev 看到的是一坨雜訊，而不是每張卡各自的討論串。
+    拿不到 thread_id 應該是「沒有討論串」而不是「貼到別的地方」。
+    """
     import runner
     if not thread_id:
-        return notify(text)
+        runner.log(f"Discord 討論串訊息略過（沒有討論串 ID）：{text[:60]}")
+        return False
     code, body = _api("POST", f"/channels/{thread_id}/messages", {"content": text[:1900]})
     if code in (200, 201):
         runner.log(f"Discord 討論串訊息已送出：{text[:60]}")
