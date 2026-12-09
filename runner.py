@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import sys
 from pathlib import Path
 
@@ -308,7 +309,58 @@ def extract_result(raw):
     return raw.strip()
 
 
-def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None):
+def _codex_progress(out_file, thread_id, stop_flag, tag):
+    """背景進度回報：每 3 分鐘把 codex 正在做什麼說到 Discord 討論串。
+
+    為什麼需要：codex 跑 20–40 分鐘是常態，如果只在開始和結束回報，
+    負責人看到的就是一片空白，不知道它是在跑還是在卡住。
+    """
+    last_len = 0
+    last_sent = 0
+    while not stop_flag.is_set():
+        stop_flag.wait(180)
+        if stop_flag.is_set():
+            break
+        try:
+            text = out_file.read_text(errors="replace")
+        except Exception:
+            continue
+        if len(text) == last_len:
+            # 沒新輸出：可能是卡住或在做長 build，報一下存活狀態
+            mins = int((dt.datetime.now() - dt.datetime.fromtimestamp(
+                out_file.stat().st_mtime)).total_seconds() // 60)
+            if mins >= 3 and dt.datetime.now().timestamp() - last_sent > 600:
+                notify_thread(f"⏳ 進行中：{tag}（{mins} 分鐘沒有新輸出，可能在跑 build）", thread_id)
+                last_sent = dt.datetime.now().timestamp()
+            continue
+        chunk = text[last_len:]
+        last_len = len(text)
+        summary = summarize_codex(chunk)
+        if summary:
+            notify_thread(f"🔧 進行中：{summary}", thread_id)
+            last_sent = dt.datetime.now().timestamp()
+
+
+def summarize_codex(chunk):
+    """從 codex 輸出一段裡抽出「它現在在做什麼」的一句話。"""
+    # codex 的動作格式是：exec\n<指令>\n<輸出>
+    cmds = re.findall(r"^/bin/zsh -lc (.+)$", chunk, flags=re.M)
+    cmds += re.findall(r"^\$ (.+)$", chunk, flags=re.M)
+    if not cmds:
+        m = re.findall(r"^(?:Thinking|思考|我將|接下來|Let me|Now)\b.*$", chunk, flags=re.M)
+        if m:
+            return m[-1].strip()[:180]
+        return ""
+    cmd = cmds[-1].strip()
+    # codex 把指令包在引號裡，還會帶 "in <cwd>" 後綴，先切乾淨
+    cmd = re.sub(r"^[\"']", "", cmd)
+    cmd = re.sub(r"[\"']\s+in\s+\S+\s*$", "", cmd)
+    cmd = cmd.rstrip("\"'")
+    # 太長就截前面，指令的重點通常在開頭
+    return cmd[:180]
+
+
+def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
     """透過 rex 跑 Codex 做事。
 
     為什麼走 rex：rex 是本機的終端多工器，負責人在 REX 裡看得到每個 block、
@@ -332,13 +384,23 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None):
     # -c 很重要：rex session 會沿用上一次的 cwd，不指定的話 codex 會跑在錯的目錄
     cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
            "--wait", "--", "bash", "-lc", script]
+    # 進度回報：背景執行緒盯著輸出檔，有新動作就報到討論串
+    stop_flag = threading.Event()
+    watcher = None
+    if thread_id:
+        watcher = threading.Thread(target=_codex_progress,
+                                   args=(out_file, thread_id, stop_flag, tag), daemon=True)
+        watcher.start()
     try:
         p = subprocess.run(cmd, cwd=workdir, env=run_env(), capture_output=True,
                            text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
+        stop_flag.set()
         log(f"[{tag}] rex/codex 逾時 {timeout}s")
         # 逾時但可能已經寫了部分輸出，讀看看
         return out_file.read_text(errors="replace") if out_file.exists() else None
+    finally:
+        stop_flag.set()
     body = out_file.read_text(errors="replace") if out_file.exists() else ""
     if not body:
         body = (p.stdout or "") + "\n" + (p.stderr or "")
@@ -555,7 +617,7 @@ def tick():
         # 所以自己從裡面抓 RESULT / PR / SHOT。
         raw = rex_codex(fill("work.md", ITEM=item, **app_vars(app)),
                         app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
-                        tag=f"work-{app['key']}")
+                        tag=f"work-{app['key']}", thread_id=thread_id)
         result = extract_result(raw or "")
         last = (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300]
         log("  " + last)
