@@ -17,7 +17,7 @@
 ## 步驟
 
 1. 先讀這個 App 的 repo CLAUDE.md 和記憶（MEMORY.md 裡跟它有關的條目，特別是版本狀態、release 步驟）。照記憶裡的做法做，不要自己發明。
-2. 看這段 commit 動到哪裡：只動後台／網站／文件、沒動到要打包的部分 → 不用打包，只在 release 卡留言「後台有更新，要部署嗎？」（若有後台改動）並結束。
+2. 看這段 commit 動到哪裡：只動後台／網站／文件、沒動到要打包的部分 → 不用打包，若有後台改動，照 release_rules：寫明 CI 會自動部署的就只確認最新 Deploy run 成功（失敗才留言）；沒寫的才在 release 卡留言「後台有更新，要部署嗎？」。然後結束。
 3. 開始前看工作目錄所在磁碟的空間（`df -h {{WORKSPACE}}`），不夠就清 build 產物（只清 build／DerivedData 這類，不要刪原始碼或別人的 worktree）。
 4. 用專用 worktree `{{WORKTREE_PREFIX}}autorelease`（沒有就 `git worktree add`），`git fetch origin main`，從 origin/main 開分支 `release-<版本>-b<build>`。
 5. 版本號：build 號加一。對外版本號：如果目前這版還在審查或已上架，照記憶的規則決定要不要升；不確定就不升、只加 build 號。

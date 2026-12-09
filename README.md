@@ -50,5 +50,5 @@ cp apps.example.json apps.json     # 每個 repo 一筆
 
 ## 注意
 
-- launchd 起的程式讀 USB 外接碟會被 macOS 隱私權限擋（`Operation not permitted`）。`WORKSPACE` 或 repo 放在外接碟的話，要先到「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」加入 `/usr/bin/python3`。
+- launchd 起的程式讀 USB 外接碟會被 macOS 隱私權限擋（`Operation not permitted`）。`WORKSPACE` 或 repo 放在外接碟的話，建議另外裝一份專用的 python（例如 `uv python install 3.12 --install-dir ~/.agent-runner-python`），只把它加進「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」，再用 `PYTHON=<那份 python> ./install-launchd.sh` 安裝，範圍比開放 `/usr/bin/python3` 小。
 - `pr-shot.sh` 會把截圖推到各 repo 的 `pr-assets` 分支，再貼進 PR。

@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -151,6 +152,198 @@ def fill(template, **kw):
     return text
 
 
+def linear_cmd(args, timeout=60):
+    """跑 linear CLI，回傳 (ok, 輸出)。"""
+    try:
+        p = subprocess.run(["linear", *args], capture_output=True, text=True,
+                           env=run_env(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "逾時"
+    except Exception as e:
+        return False, str(e)
+    return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+
+
+def linear_set_state(card_id, state):
+    """把 Linear 卡改成某個狀態。"""
+    ok, out = linear_cmd(["issue", "update", card_id, "--state", state])
+    log(f"  Linear {card_id} → {state}：{'OK' if ok else out.strip()[:120]}")
+    return ok
+
+
+def linear_comment(card_id, body):
+    """在 Linear 卡上留言。"""
+    ok, out = linear_cmd(["issue", "comment", card_id, "--body", body])
+    log(f"  Linear {card_id} 留言：{'OK' if ok else out.strip()[:120]}")
+    return ok
+
+
+def linear_api(query, variables=None):
+    """直接打 Linear GraphQL。
+
+    linear CLI 只能改 state／comment，改不了既有卡的標籤，
+    所以標籤走 API。
+    """
+    import urllib.request
+    import urllib.error
+    key = ""
+    try:
+        for line in (HOME.parent / ".linear").read_text().splitlines():
+            if line.startswith("api_key="):
+                key = line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    if not key:
+        return {"errors": [{"message": "找不到 Linear API key"}]}
+    body = json.dumps({"query": query, "variables": variables or {}}).encode()
+    req = urllib.request.Request(
+        "https://api.linear.app/graphql", data=body,
+        headers={"Content-Type": "application/json", "Authorization": key})
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:800]
+        return {"errors": [{"message": f"HTTP {e.code}", "detail": detail}]}
+    except Exception as e:
+        return {"errors": [{"message": str(e)}]}
+
+
+def linear_labels(card_id, add=None, remove=None):
+    """增減 Linear 標籤（走 API，CLI 沒這個功能）。用名稱，自動查 id。"""
+    add, remove = add or [], remove or []
+    if not add and not remove:
+        return True
+    lr = linear_api("query{ issueLabels(first:100){nodes{id name} } }")
+    ldata = lr.get("data") or {}
+    nodes = (ldata.get("issueLabels") or {}).get("nodes", []) if isinstance(ldata, dict) else []
+    by_name = {n["name"]: n["id"] for n in nodes}
+    add_ids = [by_name[n] for n in add if n in by_name]
+    rm_ids = [by_name[n] for n in remove if n in by_name]
+    missing = [n for n in list(add) + list(remove) if n not in by_name]
+    if missing:
+        log(f"  ⚠️ 找不到標籤 {missing}（現有：{sorted(by_name)[:10]}...）")
+    if not add_ids and not rm_ids:
+        return False
+    r = linear_api(
+        """mutation($id:String!,$add:[String!],$rm:[String!]){
+             issueUpdate(id:$id,input:{labelIds:$add,removeLabelIds:$rm}){success}
+           }""",
+        {"id": card_id, "add": add_ids, "rm": rm_ids})
+    data = r.get("data") or {}
+    upd = (data.get("issueUpdate") or {}) if isinstance(data, dict) else {}
+    ok = bool(upd.get("success"))
+    log(f"  Linear {card_id} 標籤 +{add} -{remove}：{'OK' if ok else str(r.get('errors'))[:150]}")
+    return ok
+
+
+def linear_team_id():
+    """拿到 Otto 的 team id（GraphQL 的 team 查詢要用 id，不是 name）。"""
+    r = linear_api("query{ viewer{ teams{ nodes{ id key name } } } }")
+    data = r.get("data") or {}
+    teams = (((data.get("viewer") or {}) if isinstance(data, dict) else {}).get("teams") or {}).get("nodes") or []
+    want = CFG.get("LINEAR_TEAM", "Otto")
+    for t in teams:
+        if t.get("name") == want or t.get("key") == want:
+            return t["id"]
+    return None
+
+
+def linear_todo_cards(projects):
+    """直接查 Linear：指定 project 裡狀態是 Todo 的卡。
+
+    為什麼不用模型去查：這是純資料篩選，GraphQL 查得到而且更快更準。
+    模型留給真正需要理解內容的地方（實作程式碼）。
+    """
+    tid = linear_team_id()
+    if not tid:
+        log(f"⚠️ 找不到 Linear team {CFG.get('LINEAR_TEAM')}")
+        return []
+    r = linear_api(
+        """query($tid:String!){
+             team(id:$tid){
+               issues(filter:{state:{type:{eq:"unstarted"}}},first:100){
+                 nodes{ id identifier title state{ name type } project{ name } labels{ nodes{ name } } }
+               }
+             }
+           }""",
+        {"tid": tid})
+    if r.get("errors"):
+        log(f"⚠️ Linear 查詢失敗：{str(r['errors'])[:200]}")
+        return []
+    data = r.get("data") or {}
+    team = (data.get("team") or {}) if isinstance(data, dict) else {}
+    issues = ((team.get("issues") or {}).get("nodes") or [])
+    proj_names = set(projects)
+    out = []
+    for it in issues:
+        pname = ((it.get("project") or {}).get("name")) or ""
+        if pname not in proj_names:
+            continue
+        st = ((it.get("state") or {}).get("type")) or ""
+        if st != "unstarted":
+            continue
+        out.append({"id": it.get("identifier"), "project": pname,
+                    "title": it.get("title"),
+                    "labels": [n.get("name") for n in ((it.get("labels") or {}).get("nodes") or [])]})
+    log(f"Linear Todo 卡（{', '.join(sorted(proj_names))}）：{len(out)} 張")
+    for c in out:
+        log(f"  {c['id']} [{c['project']}] {c['title'][:60]}")
+    return out
+
+
+def extract_result(raw):
+    """從 codex exec 的純文字輸出裡抓出結果。
+
+    codex exec 不像 claude -p 那樣回 JSON，所以自己解析。
+    規則：優先抓 "RESULT:" 那行（含後續直到下一個空白行或 SHOT:），
+    抓不到就回整段輸出，至少不要丟掉資訊。
+    """
+    if not raw:
+        return ""
+    m = re.search(r"^RESULT:\s*(.+?)(?=\n\s*\n|\nSHOT:|\Z)", raw, flags=re.M | re.S)
+    if m:
+        return m.group(1).strip()
+    return raw.strip()
+
+
+def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None):
+    """透過 rex 跑 Codex 做事。
+
+    為什麼走 rex：rex 是本機的終端多工器，負責人在 REX 裡看得到每個 block、
+    可以直接 intervene。這條路徑是「rex 的 codex」而不是裸跑 codex。
+
+    為什麼輸出寫檔：rex run 跑完就結束，block 隨之消失、stdout 只剩 block id，
+    抓不到 codex 的對話與結論。所以把輸出導進檔案，runner 再讀。
+
+    為什麼用 --wait：rex run 預設馬上回傳等於 fire-and-forget；
+    --wait 會等到終端行程結束並回傳 exit code。
+    """
+    LOGS.mkdir(exist_ok=True)
+    stamp = f"{dt.datetime.now():%Y%m%d-%H%M%S}"
+    out_file = LOGS / f"{stamp}-{tag}-codex.txt"
+    args = ["codex", "exec", "--sandbox", "danger-full-access"]
+    args += extra_args or []
+    args += [prompt]
+    # 用 bash -lc 包起來：rex 預設不經 shell 解析，直接給字串會 exit 127
+    inner = " ".join(shlex.quote(a) for a in args)
+    script = f"{inner} > {shlex.quote(str(out_file))} 2>&1"
+    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "--wait", "--",
+           "bash", "-lc", script]
+    try:
+        p = subprocess.run(cmd, cwd=workdir, env=run_env(), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log(f"[{tag}] rex/codex 逾時 {timeout}s")
+        # 逾時但可能已經寫了部分輸出，讀看看
+        return out_file.read_text(errors="replace") if out_file.exists() else None
+    body = out_file.read_text(errors="replace") if out_file.exists() else ""
+    if not body:
+        body = (p.stdout or "") + "\n" + (p.stderr or "")
+    log(f"[{tag}] rex/codex exit={p.returncode} 輸出 {len(body)} 字 → {out_file.name}")
+    return body
+
+
 def claude(prompt, model, timeout, schema=None, tools=None, tag="run"):
     args = ["claude", "-p", prompt, "--model", model, "--permission-mode", "auto",
             "--output-format", "json"]
@@ -232,13 +425,85 @@ def merged_followups(app):
     return new, done, done_file
 
 
+def card_id_of(item):
+    """從 item 文字裡抓 Linear 卡號。
+
+    item 文字有三種來源：
+    - "A. 新卡：Linear OTT-388"        → 卡號直接寫在文字裡
+    - "B. 回饋：PR <url>（分支 ott-276-social-review）" → 只有分支名
+    - "C. 已合併：PR <url>（分支 ott-388-nav-cleanup）" → 只有分支名
+
+    分支名是小寫的、可能帶 owner 前綴（sammylintw/ott-340-...），
+    所以用大小寫不敏感的 regex，並容許 ott_340 / ott340 的寫法。
+    """
+    m = re.search(r"(?i)\bott[-_]?(\d+)\b", item or "")
+    return f"OTT-{m.group(1)}" if m else ""
+
+
+def card_id_by_branch(app, item):
+    """item 文字裡沒有卡號時，用分支名反查 Linear 卡。
+
+    分支名通常就是 <卡號>-<短英文>，但有些是 sammylintw/ott-340-...。
+    先從分支名解析；解析不到就查 GitHub 上這個 repo 的 open PR，
+    看 PR 標題或 body 有沒有提到卡號。
+    """
+    m = re.search(r"(?i)分支\s+([A-Za-z0-9._/-]+)", item or "")
+    if not m:
+        return ""
+    branch = m.group(1).strip().rstrip("、，。").rsplit("/", 1)[-1]
+    m2 = re.search(r"(?i)\bott[-_]?(\d+)\b", branch)
+    if m2:
+        return f"OTT-{m2.group(1)}"
+    # 分支名沒有卡號 → 找這個分支的 PR，看標題
+    for pr in gh_json(["pr", "list", "-R", app["github"], "--state", "all",
+                       "--search", f"head:{branch}", "--json", "number,title,url"]) or []:
+        m3 = re.search(r"(?i)\bott[-_]?(\d+)\b", pr.get("title", "") or "")
+        if m3:
+            return f"OTT-{m3.group(1)}"
+    return ""
+
+
+def repo_reachable(app, timeout=15):
+    """repo 所在的磁碟還在嗎？
+
+    外接碟 USB 層斷線時，git fetch 會永遠卡住（不是失敗，是不回來），
+    整輪 tick 就停在那裡，lock 擋住後面所有輪次。
+    所以先用有 timeout 的方式探一次，讀不到就跳過這個 app。
+    """
+    repo_dir = app["repo_dir"]
+    if not os.path.isdir(repo_dir):
+        log(f"⚠️ {app['name']}：repo 不存在或磁碟沒掛上（{repo_dir}），跳過")
+        return False
+    try:
+        r = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-dir"],
+                           capture_output=True, timeout=timeout)
+        if r.returncode != 0:
+            log(f"⚠️ {app['name']}：repo 讀不到（磁碟可能斷線），跳過")
+            return False
+        return True
+    except subprocess.TimeoutExpired:
+        log(f"⚠️ {app['name']}：讀 repo 逾時 {timeout}s（磁碟卡住），跳過")
+        return False
+    except Exception as e:
+        log(f"⚠️ {app['name']}：讀 repo 失敗（{e}），跳過")
+        return False
+
+
 def tick():
     lk = lock_or_exit()
     if not workspace_ready():
         return
     items = []
     for app in APPS.values():
-        subprocess.run(["git", "-C", app["repo_dir"], "fetch", "-q", "origin", "main"])
+        # 磁碟不可達就跳過這個 app，不要卡住整輪
+        if not repo_reachable(app):
+            continue
+        try:
+            subprocess.run(["git", "-C", app["repo_dir"], "fetch", "-q", "origin", "main"],
+                           timeout=120)
+        except subprocess.TimeoutExpired:
+            log(f"⚠️ {app['name']}：git fetch 逾時，跳過這個 app")
+            continue
         for it in pr_feedback(app):
             items.append((app, it))
         new, done, done_file = merged_followups(app)
@@ -248,21 +513,17 @@ def tick():
         done_file.write_text(json.dumps(sorted(done)))
 
     projects = "、".join(f"「{a['linear_project']}」" for a in APPS.values())
-    schema = {"type": "object", "properties": {
-        k: {"type": "array", "items": {"type": "object", "properties": {
-            "id": {"type": "string"}, "project": {"type": "string"}}, "required": ["id", "project"]}}
-        for k in ("todo", "replied")}, "required": ["todo", "replied"]}
-    chk = claude(fill("check.md", PROJECTS=projects), CFG["CHECK_MODEL"], 300, schema=schema,
-                 tools=["mcp__claude_ai_Linear__list_issues", "mcp__claude_ai_Linear__list_comments",
-                        "mcp__claude_ai_Linear__get_issue"], tag="check")
-    found = (chk or {}).get("structured_output") or {"todo": [], "replied": []}
+    # 直接查 Linear，不跑模型：查卡是純資料篩選，GraphQL 更快更準。
     by_project = {a["linear_project"]: a for a in APPS.values()}
-    for kind, label in (("replied", "B. 回饋：Linear 卡 {id} 有負責人的新留言"),
-                        ("todo", "A. 新卡：Linear {id}")):
-        for card in found.get(kind, []):
-            app = by_project.get(card["project"])
-            if app:
-                items.append((app, label.format(id=card["id"])))
+    for card in linear_todo_cards(list(by_project)):
+        app = by_project.get(card["project"])
+        if not app:
+            continue
+        # 卡上已經標「待審」= 上一輪做完等人看，不重複接。
+        if CFG.get("REVIEW_LABEL") in (card.get("labels") or []):
+            log(f"  略過 {card['id']}：已有「{CFG['REVIEW_LABEL']}」標籤")
+            continue
+        items.append((app, f"A. 新卡：Linear {card['id']} — {card['title']}"))
 
     if not items:
         log("沒事")
@@ -270,10 +531,12 @@ def tick():
     for app, item in items[: int(CFG["MAX_ITEMS_PER_TICK"])]:
         log(f"處理 {app['name']}：{item}")
         # 每張卡開一個 Discord 討論串，後續回報都集中在那個串裡
-        card_id = ""
-        m = re.search(r"(OTT-\d+)", item)
-        if m:
-            card_id = m.group(1)
+        # 卡號可能出現在 item 文字裡（"Linear OTT-276"），
+        # 也可能只出現在分支名裡（"分支 ott-276-social-review"），
+        # 所以大小寫不敏感、兩種格式都要認。
+        card_id = card_id_of(item) or card_id_by_branch(app, item)
+        if not card_id:
+            log(f"  ⚠️ 抓不到卡號，這則回報只能留在頻道：{item[:120]}")
         thread_id = None
         if card_id:
             thread_id = thread_for(app, card_id)
@@ -282,9 +545,16 @@ def tick():
                 if thread_id:
                     remember_thread(app, card_id, thread_id)
         notify_thread(f"🚀 開始做：{app['name']} — {item}", thread_id)
-        out = claude(fill("work.md", ITEM=item, **app_vars(app)),
-                     CFG["WORK_MODEL"], int(CFG["WORK_TIMEOUT_SEC"]), tag=f"work-{app['key']}")
-        result = (out or {}).get("result", "")
+        # Linear 卡片：runner 自己更新（Codex 沒有 Linear MCP，文字裡給它 Linear CLI 也沒權限）
+        if card_id and item.startswith("A."):
+            linear_set_state(card_id, "In Progress")
+            linear_comment(card_id, "🤖 開始做了")
+        # 執行層：rex 跑 Codex。codex exec 的輸出是純文字（不是 JSON），
+        # 所以自己從裡面抓 RESULT / PR / SHOT。
+        raw = rex_codex(fill("work.md", ITEM=item, **app_vars(app)),
+                        app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
+                        tag=f"work-{app['key']}")
+        result = extract_result(raw or "")
         last = (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300]
         log("  " + last)
         # RESULT 裡有 PR 連結就一起回報
@@ -292,11 +562,24 @@ def tick():
         pm = re.search(r"https://github\.com/\S+/pull/\d+", result)
         if pm:
             pr_url = pm.group(0)
-        if (out or {}).get("is_error"):
+        failed = raw is None or "RESULT: failed" in result.lower()
+        blocked = "RESULT: blocked" in result.lower()
+        if failed:
             notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
+            if card_id:
+                linear_labels(card_id, add=[CFG["BLOCKED_LABEL"]])
+        elif blocked:
+            # 做到決策關卡就停：等人點頭，不越關。
+            notify_thread(f"⏸️ 等負責人點頭：{app['name']} — {item}\n{last}", thread_id)
+            if card_id:
+                linear_labels(card_id, add=[CFG["BLOCKED_LABEL"], CFG["REVIEW_LABEL"]])
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
             notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
+            if card_id:
+                linear_labels(card_id, add=[CFG["REVIEW_LABEL"]])
+                if pr_url:
+                    linear_comment(card_id, f"🤖 PR：{pr_url}\n{last}")
         # 截圖直接上傳到 Discord（private repo 的 GitHub raw 連結在 Discord 看得到，
         # 但沒權限的人看到的是 404）
         shots = re.findall(r"^SHOT:\s*(\S+)", result, flags=re.M)

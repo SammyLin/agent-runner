@@ -1,6 +1,6 @@
 #!/bin/sh
 # 安裝成 macOS launchd 排程：tick 每 20 分鐘、release 每小時。
-# 用法：./install-launchd.sh [label 前綴，預設 local.agent-runner]
+# 用法：[PYTHON=/path/to/python3] ./install-launchd.sh [label 前綴，預設 local.agent-runner]
 set -eu
 dir=$(cd "$(dirname "$0")" && pwd)
 prefix=${1:-local.agent-runner}
@@ -20,7 +20,7 @@ install() { # $1=指令 $2=間隔秒數
 <plist version="1.0"><dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/bin/python3</string><string>$dir/runner.py</string><string>$1</string>
+    <string>${PYTHON:-/usr/bin/python3}</string><string>$dir/runner.py</string><string>$1</string>
   </array>
   <key>WorkingDirectory</key><string>$dir</string>
   <key>StartInterval</key><integer>$2</integer>
