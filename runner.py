@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from notify import notify, notify_thread
+
 HOME = Path(__file__).resolve().parent
 STATE = HOME / "state"
 LOGS = HOME / "logs"
@@ -62,6 +64,33 @@ def log(msg):
         f.write(line + "\n")
 
 
+def _thread_file(app):
+    return STATE / f"{app['key']}.threads.json"
+
+
+def thread_for(app, card_id):
+    """查這張卡之前開過的 Discord 討論串，沒有回 None。"""
+    f = _thread_file(app)
+    if not f.exists():
+        return None
+    try:
+        return (json.loads(f.read_text()) or {}).get(card_id)
+    except Exception:
+        return None
+
+
+def remember_thread(app, card_id, thread_id):
+    """記住這張卡對應的 Discord 討論串，下次 tick 直接回同一個串。"""
+    f = _thread_file(app)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(f.read_text()) if f.exists() else {}
+    except Exception:
+        data = {}
+    data[card_id] = thread_id
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
 def run_env():
     """launchd 不讀 shell 設定檔：SECRET_ENV_FILE 有設就 source 它，讓 claude、gh、建置工具拿得到金鑰。"""
     env = dict(os.environ)
@@ -76,6 +105,10 @@ def run_env():
     extra = [os.path.expanduser(p) for p in CFG.get("EXTRA_PATH", "").split(":") if p]
     env["PATH"] = ":".join(extra + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                                     "/usr/sbin", "/sbin", str(Path.home() / ".local/bin")])
+    # 工作 shell 的 CLAUDE_CODE_OAUTH_TOKEN 會蓋掉本機 OAuth 憑證，讓 claude -p 直接
+    # 401 token_revoked（而 claude auth status 還說已登入）。拿掉它就會走本機憑證。
+    if env.pop("CLAUDE_CODE_OAUTH_TOKEN", None):
+        log("已移除環境變數 CLAUDE_CODE_OAUTH_TOKEN，改用本機 OAuth 憑證")
     return env
 
 
@@ -234,10 +267,35 @@ def tick():
         return
     for app, item in items[: int(CFG["MAX_ITEMS_PER_TICK"])]:
         log(f"處理 {app['name']}：{item}")
+        # 每張卡開一個 Discord 討論串，後續回報都集中在那個串裡
+        card_id = ""
+        m = re.search(r"(OTT-\d+)", item)
+        if m:
+            card_id = m.group(1)
+        thread_id = None
+        if card_id:
+            thread_id = thread_for(app, card_id)
+            if not thread_id:
+                thread_id = notify.open_thread(f"{app['name']} {card_id}")
+                if thread_id:
+                    remember_thread(app, card_id, thread_id)
+        notify_thread(f"🚀 開始做：{app['name']} — {item}", thread_id)
         out = claude(fill("work.md", ITEM=item, **app_vars(app)),
                      CFG["WORK_MODEL"], int(CFG["WORK_TIMEOUT_SEC"]), tag=f"work-{app['key']}")
         result = (out or {}).get("result", "")
-        log("  " + (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300])
+        last = (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300]
+        log("  " + last)
+        # RESULT 裡有 PR 連結就一起回報
+        pr_url = ""
+        pm = re.search(r"https://github\.com/\S+/pull/\d+", result)
+        if pm:
+            pr_url = pm.group(0)
+        if (out or {}).get("is_error"):
+            notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
+        else:
+            tail = f"\n📋 PR：{pr_url}" if pr_url else ""
+            notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
+
 
 
 # ---------- release ----------
@@ -286,6 +344,77 @@ def status():
     print(f"log: {LOGS}")
 
 
+# ---------- merge ----------
+
+def merge_pr(repo, number, method="squash"):
+    """合併一個 PR。回傳 (ok, message)。"""
+    cmd = ["gh", "pr", "merge", str(number), "-R", repo, f"--{method}", "--delete-branch"]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=run_env())
+    ok = p.returncode == 0
+    msg = (p.stdout or p.stderr or "").strip().splitlines()
+    return ok, (msg[-1][:300] if msg else ("成功" if ok else "失敗"))
+
+
+def merge_by_card(card_id, method="squash"):
+    """依 Linear 卡號找該卡對應的 PR 並合併。回傳 (ok, message)。"""
+    m = re.search(r"(OTT-\d+)", card_id or "")
+    if not m:
+        return False, "看不出卡號"
+    key = m.group(1).lower()
+    found = []
+    for app in APPS.values():
+        prs = gh_json(["pr", "list", "-R", app["github"], "--state", "open",
+                       "--search", f"head:{key}-", "--json", "number,url,title,headRefName"]) or []
+        for p in prs:
+            found.append((app, p))
+    if not found:
+        return False, f"找不到 {key} 對應的開啟中 PR"
+    if len(found) > 1:
+        nums = ", ".join(f"#{p['number']}" for _, p in found)
+        return False, f"{key} 有多個開啟中的 PR（{nums}），請指定 PR 號碼"
+    app, pr = found[0]
+    ok, msg = merge_pr(app["github"], pr["number"], method)
+    if ok:
+        log(f"已合併 {app['github']} PR #{pr['number']}：{msg}")
+        # 通知到該卡的討論串
+        tid = thread_for(app, m.group(1))
+        notify_thread(f"🔀 已合併 PR #{pr['number']}：{pr['url']}\n{msg}", tid)
+    else:
+        log(f"合併失敗 {app['github']} PR #{pr['number']}：{msg}")
+        tid = thread_for(app, m.group(1))
+        notify_thread(f"⚠️ 合併失敗 PR #{pr['number']}：{msg}", tid)
+    return ok, msg
+
+
+def cmd_merge(argv):
+    """用法：runner.py merge <卡號或PR號碼> [squash|merge|rebase]"""
+    if not argv:
+        print("用法：runner.py merge <OTT-123 或 123> [squash|merge|rebase]")
+        return 2
+    target = argv[0]
+    method = argv[1] if len(argv) > 1 else "squash"
+    if method not in ("squash", "merge", "rebase"):
+        print("method 只能是 squash / merge / rebase")
+        return 2
+    if re.fullmatch(r"(OTT-)?\d+", target, flags=re.I) and not target.upper().startswith("OTT-"):
+        # 純數字：先找是哪個 repo 的 PR
+        num = target
+        found = []
+        for app in APPS.values():
+            data = gh_json(["pr", "view", num, "-R", app["github"], "--json", "number,url,state"]) or []
+            if data:
+                found.append((app, data[0]))
+        if not found:
+            print(f"找不到 PR #{num}")
+            return 1
+        app, pr = found[0]
+        ok, msg = merge_pr(app["github"], pr["number"], method)
+    else:
+        ok, msg = merge_by_card(target, method)
+    print(("✅ " if ok else "❌ ") + msg)
+    return 0 if ok else 1
+
+
 def show_prompt():
     if len(sys.argv) < 4 or sys.argv[3] not in APPS:
         sys.exit(f"用法：runner.py prompt <work|release|check> <{'|'.join(APPS)}>")
@@ -297,4 +426,6 @@ def show_prompt():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "merge":
+        sys.exit(cmd_merge(sys.argv[2:]))
     {"tick": tick, "release": release, "status": status, "prompt": show_prompt}[cmd]()
