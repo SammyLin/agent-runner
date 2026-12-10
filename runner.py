@@ -908,6 +908,50 @@ def gate_state_file(app):
     return STATE / f"{app['key']}.gates.json"
 
 
+def block_state_file(app):
+    """blocked 計數：記錄每張卡被擋住幾次、什麼時候擋的。
+
+    為什麼要記：blocked 現在退回 Todo（不標「待審」才不會被略過），
+    但那代表下一輪 tick 會再接一次、再跑一次 codex、又被擋。
+    每 20 分鐘重跑一次、每次燒 15 分鐘，是熱迴圈。
+    連續被擋到一定次數就不自動重試了，等負責人回覆再說。
+    """
+    return STATE / f"{app['key']}.blocked.json"
+
+
+def load_block_state(app):
+    f = block_state_file(app)
+    if not f.exists():
+        return {}
+    try:
+        return json.loads(f.read_text()) or {}
+    except Exception:
+        return {}
+
+
+def save_block_state(app, data):
+    f = block_state_file(app)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def block_backoff_hit(app, card_id, max_tries=3, hours=24):
+    """這張卡最近被擋太多次（而且是在退避期內）→ 不該再自動重試。
+
+    回傳 (該不該跳過, 已經擋幾次, 上次擋的時間)。
+    """
+    rec = (load_block_state(app) or {}).get(card_id) or {}
+    tries = int(rec.get("tries") or 0)
+    if tries < max_tries:
+        return False, tries, rec.get("at")
+    try:
+        last = dt.datetime.fromisoformat(rec.get("at") or "")
+    except Exception:
+        return False, tries, rec.get("at")
+    age = (dt.datetime.now() - last).total_seconds() / 3600.0
+    return age < hours, tries, rec.get("at")
+
+
 def load_gate_state(app):
     f = gate_state_file(app)
     if not f.exists():
@@ -1272,6 +1316,13 @@ def tick():
             ready_cards.append(card)
 
     for card in ready_cards:
+        # 熱迴圈防護：這張卡最近被 codex 擋太多次就先不自動重試。
+        # 被擋代表「codex 覺得還要人拍板」，再跑一次結果一樣，
+        # 每 20 分鐘燒一次 codex 沒有意義。等人回覆或過了退避期再說。
+        skip, tries, at = block_backoff_hit(card["_app"], card["id"])
+        if skip:
+            log(f"  略過 {card['id']}：已被擋 {tries} 次（{at}），退避中不自動重試，等負責人回覆")
+            continue
         items.append((card["_app"], f"A. 新卡：Linear {card['id']} — {card['title']}"))
 
     if not items:
@@ -1370,6 +1421,14 @@ def tick():
                               remove=[CFG.get("REVIEW_LABEL") or "待審"])
                 linear_set_state(card_id, "Todo")
                 linear_comment(card_id, "🤖 做到決策關卡停下來了，等你點頭")
+                # 記被擋次數：連續被擋太多次就不自動重試（熱迴圈）
+                bs = load_block_state(app)
+                prev = (bs.get(card_id) or {}).get("tries") or 0
+                bs[card_id] = {"tries": int(prev) + 1,
+                               "at": dt.datetime.now().isoformat(timespec="seconds"),
+                               "why": last[:120]}
+                save_block_state(app, bs)
+                log(f"  {card_id} 已被擋 {int(prev) + 1} 次")
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
             notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
@@ -1379,6 +1438,12 @@ def tick():
                 linear_set_state(card_id, "In Review" if pr_url else "Done")
                 if pr_url:
                     linear_comment(card_id, f"🤖 PR：{pr_url}\n{last}")
+                # 成功了就清掉被擋的計數，否則下次這張卡有新回饋時
+                # 還在退避中，明明該做卻被跳過。
+                if card_id:
+                    bs = load_block_state(app)
+                    if bs.pop(card_id, None) is not None:
+                        save_block_state(app, bs)
         # 截圖直接上傳到 Discord（private repo 的 GitHub raw 連結在 Discord 看得到，
         # 但沒權限的人看到的是 404）
         shots = re.findall(r"^SHOT:\s*(\S+)", result, flags=re.M)
