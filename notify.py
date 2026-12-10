@@ -108,6 +108,73 @@ def notify_thread(text, thread_id):
     return False
 
 
+def thread_has_marker(thread_id, marker, limit=50):
+    """討論串裡是否已經有含 marker 的訊息。
+
+    為什麼需要：runner 改版前已經問過的卡，state 檔是新的、沒有記錄，
+    改版後第一次 tick 會再問一次 → 同一個串裡出現兩段一樣的「⏸️ 我先不動」。
+    先看串裡有沒有問過，才決定要不要重發。
+    """
+    import runner
+    if not thread_id or not marker:
+        return False
+    code, body = _api("GET", f"/channels/{thread_id}/messages?limit={int(limit)}")
+    if code != 200:
+        return False
+    try:
+        msgs = json.loads(body)
+    except Exception:
+        return False
+    if not isinstance(msgs, list):
+        return False
+    return any(marker in (m.get("content") or "") for m in msgs)
+
+
+def latest_thread_reply(thread_id, marker, limit=50):
+    """找出討論串裡，負責人在 marker 訊息之後的回覆。
+
+    為什麼需要：runner 在卡上遇到「要負責人先決定」的關卡時會停，
+    在討論串問「你回覆要怎麼做，我再接著做」。但 runner 原本只看
+    Linear 留言，看不到 Discord 的回覆 → 那張卡就永遠是死路。
+    這裡把「marker 訊息之後、不是 bot 發的訊息」找出來，
+    讓 runner 知道有人已經拍板了，可以接著做。
+
+    回傳 (回覆文字, 送出時間) 或 (None, None)。
+    """
+    import runner
+    if not thread_id or not marker:
+        return None, None
+    code, body = _api("GET", f"/channels/{thread_id}/messages?limit={int(limit)}")
+    if code != 200:
+        runner.log(f"讀討論串訊息失敗 HTTP {code}：{body[:120]}")
+        return None, None
+    try:
+        msgs = json.loads(body)
+    except Exception:
+        return None, None
+    if not isinstance(msgs, list):
+        return None, None
+    # Discord 由新到舊：msgs[0] 是最新的。
+    # marker 訊息之後的回覆＝比 marker 還新＝index 比較小。
+    # 所以要在 msgs[:marker_idx] 裡面，由新往舊找第一則非 bot 的訊息。
+    marker_idx = None
+    for i, m in enumerate(msgs):
+        if marker in (m.get("content") or ""):
+            marker_idx = i
+            break
+    if marker_idx is None:
+        return None, None
+    for m in msgs[:marker_idx]:
+        author = m.get("author") or {}
+        if author.get("bot"):
+            continue
+        content = (m.get("content") or "").strip()
+        if not content:
+            continue
+        return content, m.get("timestamp") or ""
+    return None, None
+
+
 def upload_images(files, thread_id, text=""):
     """把圖片直接上傳到 Discord 討論串。
 

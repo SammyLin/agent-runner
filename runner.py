@@ -376,11 +376,16 @@ def linear_owner_replies(projects):
     return out
 
 
-def linear_todo_cards(projects):
+def linear_todo_cards(projects, extra_cards=None):
     """直接查 Linear：指定 project 裡狀態是 Todo 的卡。
 
-    為什麼不用模型去查：這是純資料篩選，GraphQL 查得到而且更快更準。
+    為什麼不用模型去查：這是純資料過濾，GraphQL 查得到而且更快更準。
     模型留給真正需要理解內容的地方（實作程式碼）。
+
+    extra_cards：卡號 → app key 的額外對應。
+    為什麼需要：有些卡在 Linear 上沒有掛 project（例如「好多事」的需求卡
+    OTT-459／OTT-460），只比對 project name 就會漏掉它們 → 那張卡永遠沒人接。
+    這張對應表寫在 apps.json 的 "cards" 欄位，由本機設定決定。
     """
     tid = linear_team_id()
     if not tid:
@@ -390,7 +395,8 @@ def linear_todo_cards(projects):
         """query($tid:String!){
              team(id:$tid){
                issues(filter:{state:{type:{eq:"unstarted"}}},first:100){
-                 nodes{ id identifier title state{ name type } project{ name } labels{ nodes{ name } } }
+                 nodes{ id identifier url title description state{ name type } project{ name } labels{ nodes{ name } }
+                        comments(first:30){ nodes{ body createdAt } } }
                }
              }
            }""",
@@ -402,20 +408,29 @@ def linear_todo_cards(projects):
     team = (data.get("team") or {}) if isinstance(data, dict) else {}
     issues = ((team.get("issues") or {}).get("nodes") or [])
     proj_names = set(projects)
+    extra_cards = extra_cards or {}
     out = []
     for it in issues:
         pname = ((it.get("project") or {}).get("name")) or ""
-        if pname not in proj_names:
+        cid = it.get("identifier")
+        if pname not in proj_names and cid not in extra_cards:
             continue
         st = ((it.get("state") or {}).get("type")) or ""
         if st != "unstarted":
             continue
-        out.append({"id": it.get("identifier"), "project": pname,
+        cnodes = ((it.get("comments") or {}).get("nodes") or [])
+        out.append({"id": cid, "project": pname,
+                    "app_key": extra_cards.get(cid),
+                    "url": it.get("url") or "",
                     "title": it.get("title"),
+                    "description": it.get("description") or "",
+                    "comments": [(c.get("body") or "") for c in cnodes],
+                    "comment_meta": [{"body": (c.get("body") or ""),
+                                      "createdAt": c.get("createdAt") or ""} for c in cnodes],
                     "labels": [n.get("name") for n in ((it.get("labels") or {}).get("nodes") or [])]})
     log(f"Linear Todo 卡（{', '.join(sorted(proj_names))}）：{len(out)} 張")
     for c in out:
-        log(f"  {c['id']} [{c['project']}] {c['title'][:60]}")
+        log(f"  {c.get('id')} [{c.get('project') or '（無 project）'}] {str(c.get('title') or '')[:60]}")
     return out
 
 
@@ -769,6 +784,81 @@ def card_has_open_pr(card_id):
     return None
 
 
+def format_card_for_prompt(card):
+    """把 Linear 卡的完整內容整理成給 Codex 看的純文字。
+
+    為什麼要這麼做：Codex 沒有 Linear 權限，跑 `linear issue show` 一定失敗。
+    之前只給標題，Codex 拿不到需求就回 RESULT: blocked（實測 OTT-375）。
+    所以由 runner 端抓下來直接餵進 prompt。
+    """
+    parts = [f"### 卡片 {card['id']}：{card['title']}", ""]
+    desc = (card.get("description") or "").strip()
+    parts.append("**描述**：")
+    parts.append(desc if desc else "(沒有描述)")
+    parts.append("")
+    comments = [c for c in (card.get("comments") or []) if (c or "").strip()]
+    if comments:
+        parts.append("**留言**（由上到下，最後幾則通常是最新的指示）：")
+        for c in comments[-8:]:
+            parts.append("---")
+            parts.append(c.strip())
+        parts.append("")
+    return "\n".join(parts)
+
+
+def detect_decision_gate(card):
+    """這張卡是不是有「要負責人先決定」的地方？有的話不該自動開工。
+
+    為什麼要這道：prompt 有教 Codex 遇到關卡回 RESULT: blocked，
+    但卡片寫法千變萬化（「待決定」「等你回覆才開工」「要先決定方向」
+    「開工前先給負責人看」），Codex 很可能自己猜一個方向做完。
+    與其賭 Codex 會停下來，不如派工前就先掃一遍，確定沒有才放行。
+
+    回傳 (True/False, 原因)——有原因就是卡上有明確的等待點。
+    """
+    text = (card.get("title") or "") + "\n" + (card.get("description") or "")
+    text += "\n" + "\n".join(card.get("comments") or [])
+    # 引用別張卡的連結文字（例如「（睡鯨商店是否關閉）」）不該算本卡的關卡。
+    # 把 markdown 連結和裸露的卡號引用拿掉，再掃。
+    scan = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", text)
+    scan = re.sub(r"OTT-\d+", " ", scan)
+    # 這些片語代表「有人要先拍板」。刻意要求句中有等待的語氣，
+    # 不然會誤判成「已決定要做什麼」的敘述。
+    patterns = [
+        (r"待決定", "卡上有「待決定」項目"),
+        (r"待確認", "卡上有「待確認」項目"),
+        (r"待討論", "卡上有「待討論」項目"),
+        (r"等你回覆.{0,10}才開工", "卡上寫「等你回覆才開工」"),
+        (r"等你回覆", "卡上寫「等你回覆」"),
+        (r"等.{0,12}(才|後)開工", "卡上寫「等…才開工／後開工」"),
+        (r"在討論串確認.{0,10}再動手", "卡上寫「在討論串確認做法再動手」"),
+        (r"要先決定", "卡上寫「要先決定」"),
+        (r"先決定方向", "卡上寫「先決定方向」"),
+        (r"開工前先給負責人看", "卡上寫「開工前先給負責人看」"),
+        (r"開工前要問負責人", "卡上寫「開工前要問負責人」"),
+        (r"由負責人.{0,8}決定", "由負責人決定"),
+        (r"要負責人先看", "要負責人先看"),
+        (r"等負責人回覆", "等負責人回覆"),
+        (r"先看截圖.{0,6}點頭", "要先看截圖再點頭"),
+        (r"待查證", "卡上標「待查證」，要先查證再決定"),
+        (r"要.{0,10}完成後才做", "有前置依賴，前一步沒完成不能做"),
+        (r"哪個.{0,12}(比較安全|比較好|要.{0,4}做)", "步驟裡要負責人選一個做法"),
+    ]
+    hits = []
+    for pat, why in patterns:
+        if re.search(pat, scan):
+            hits.append(why)
+    if not hits:
+        return False, ""
+    # 同一個原因只留一次
+    seen, uniq = set(), []
+    for h in hits:
+        if h not in seen:
+            seen.add(h)
+            uniq.append(h)
+    return True, "；".join(uniq)
+
+
 def recover_orphans():
     """把上次中斷的卡退回 Todo。
 
@@ -814,6 +904,130 @@ def recover_orphans():
             linear_comment(cid, "🤖 上次處理中斷了，已退回 Todo 重新排隊")
 
 
+def gate_state_file(app):
+    return STATE / f"{app['key']}.gates.json"
+
+
+def load_gate_state(app):
+    f = gate_state_file(app)
+    if not f.exists():
+        return {}
+    try:
+        return json.loads(f.read_text()) or {}
+    except Exception:
+        return {}
+
+
+def save_gate_state(app, data):
+    f = gate_state_file(app)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+GATE_MARKER = "⏸️ 這張卡有要你先決定的東西"
+
+
+def extract_open_questions(card):
+    """把卡片上「待確認／待決定／待討論」區塊裡的項目抽出來。
+
+    為什麼需要：只在討論串貼「這張卡有決策關卡」＝回報沒用。
+    負責人看到的是「原因：卡上有「待確認」項目」，但要回什麼？
+    把那幾條原文抓出來貼上去，負責人才有東西可以逐條回覆。
+    """
+    text = (card.get("description") or "")
+    heads = ["待確認", "待決定", "待討論", "待查證"]
+    lines = text.splitlines()
+    picked, grabbing = [], False
+    for line in lines:
+        stripped = line.strip()
+        # 標題行：## 待確認 / **待確認**
+        norm = stripped.strip("#* ").strip()
+        if any(norm.startswith(h) for h in heads) and len(norm) <= len(max(heads)) + 6:
+            grabbing = True
+            continue
+        if grabbing:
+            # 遇到下一個標題就停
+            if stripped.startswith("#"):
+                grabbing = False
+                continue
+            if stripped.startswith("* ") or stripped.startswith("- "):
+                body = stripped[2:].strip()
+                if body:
+                    picked.append(body)
+            elif stripped and not stripped.startswith(">"):
+                # 非條列的說明句也帶上（很短才帶，避免整段搬過去）
+                if len(stripped) <= 60 and not stripped.endswith("："):
+                    picked.append(stripped)
+    return picked[:8]
+
+
+def handle_decision_gate(app, card, why, todo_cards):
+    """卡上有「要負責人先拍板」的關卡：開討論串問，等回覆，不自己猜方向。
+
+    三件事要對：
+    1. 每次 tick 都重發一次同一段「⏸️ 我先不動」＝洗版。→ 用 state 記錄問過，
+       同一張卡、同一個原因只問一次（原因變了才重新問）。
+    2. 只在 Discord 回覆沒人接。→ 讀討論串裡負責人的回覆，有回覆就解鎖。
+    3. 問了之後這張卡永遠停在 Todo，因為卡上那些字還在。→ 有人回覆過就算拍板，
+       把回覆內容帶進 prompt 繼續做。
+
+    回傳 (可以開工, 回覆文字)。
+    """
+    gated, _ = detect_decision_gate(card)
+    cid = card["id"]
+    tid = thread_for(app, cid)
+    if not tid:
+        tid = notify_mod.open_thread(f"{app['name']} {cid}")
+        if tid:
+            remember_thread(app, cid, tid)
+
+    # 1. 負責人已經在討論串回覆了嗎？
+    reply = ""
+    if tid:
+        reply, _ts = notify_mod.latest_thread_reply(tid, GATE_MARKER)
+    if reply:
+        gates = load_gate_state(app)
+        gates.pop(cid, None)
+        save_gate_state(app, gates)
+        log(f"✅ {cid} 的關卡有人回覆了（{reply[:40]}），繼續做")
+        return True, reply
+
+    # 2. 還沒問過 → 開串問一次
+    # 「問過沒」以討論串實際內容為準，不只看 state 檔：
+    # runner 改版前問過的卡，state 檔是新的、沒有記錄，
+    # 只看 state 會在同一個串裡重複問一次。
+    gates = load_gate_state(app)
+    rec = gates.get(cid) or {}
+    already_asked = rec.get("why") == why
+    if not already_asked and tid:
+        already_asked = notify_mod.thread_has_marker(tid, GATE_MARKER)
+    if not already_asked:
+        gates[cid] = {"why": why, "asked_at": dt.datetime.now().isoformat(timespec="seconds")}
+        save_gate_state(app, gates)
+        if tid:
+            questions = extract_open_questions(card)
+            qtext = ""
+            if questions:
+                qtext = ("\n\n**卡上列了這些要你決定的項目，逐條回覆就好：**\n"
+                         + "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1)))
+            notify_thread(
+                f"{GATE_MARKER}，我先不動：\n"
+                f"**{card['title']}**\n"
+                f"原因：{why}\n"
+                f"Linear：{card.get('url') or ''}"
+                f"{qtext}\n\n"
+                f"你在這裡回覆要怎麼做，我再接著做。",
+                tid)
+        linear_comment(cid, f"🤖 這張卡有決策關卡（{why}），先不自動開工，等負責人指示")
+        log(f"⏸️ {cid} 有決策關卡（{why}），已開討論串等回覆")
+    else:
+        if rec.get("why") != why:
+            gates[cid] = {"why": why, "asked_at": dt.datetime.now().isoformat(timespec="seconds")}
+            save_gate_state(app, gates)
+        log(f"⏸️ {cid} 有決策關卡（{why}），已經問過了，等回覆中")
+    return False, ""
+
+
 def tick():
     lk = lock_or_exit()
     if not workspace_ready():
@@ -841,15 +1055,46 @@ def tick():
     projects = "、".join(f"「{a['linear_project']}」" for a in APPS.values())
     # 直接查 Linear，不跑模型：查卡是純資料篩選，GraphQL 更快更準。
     by_project = {a["linear_project"]: a for a in APPS.values()}
-    for card in linear_todo_cards(list(by_project)):
-        app = by_project.get(card["project"])
+    # 沒有掛 project 的卡也要有人接：apps.json 每個 app 可以用 "cards" 指定
+    # 額外的卡號（例如「好多事」的需求卡 OTT-459／OTT-460 掛在 costco 上）。
+    extra_cards = {}
+    for key, a in APPS.items():
+        for cid in (a.get("cards") or []):
+            extra_cards[cid.upper()] = key
+    todo_cards = linear_todo_cards(list(by_project), extra_cards)
+
+    # 決策關卡要先判斷、而且不能佔掉本輪的工作名額。
+    # 舊做法是在 items[:MAX_ITEMS_PER_TICK] 切片裡才判斷 → 兩張有關卡的卡
+    # 每 20 分鐘吃掉 2 個名額然後 continue，後面的卡（OTT-280）永遠輪不到。
+    gated_cards = []
+    ready_cards = []
+    for card in todo_cards:
+        app = by_project.get(card["project"]) or APPS.get(card.get("app_key") or "")
         if not app:
             continue
         # 卡上已經標「待審」= 上一輪做完等人看，不重複接。
         if CFG.get("REVIEW_LABEL") in (card.get("labels") or []):
             log(f"  略過 {card['id']}：已有「{CFG['REVIEW_LABEL']}」標籤")
             continue
-        items.append((app, f"A. 新卡：Linear {card['id']} — {card['title']}"))
+        card["_app"] = app
+        if detect_decision_gate(card)[0]:
+            gated_cards.append(card)
+        else:
+            ready_cards.append(card)
+
+    # 有關卡的卡：開串問，但不佔工作名額，也不洗版。
+    for card in gated_cards:
+        if not repo_reachable(card["_app"]):
+            log(f"⚠️ 略過 {card['id']} 的關卡詢問：repo 讀不到")
+            continue
+        ok, reply = handle_decision_gate(card["_app"], card,
+                                         detect_decision_gate(card)[1], todo_cards)
+        if ok:
+            card["_owner_reply"] = reply
+            ready_cards.append(card)
+
+    for card in ready_cards:
+        items.append((card["_app"], f"A. 新卡：Linear {card['id']} — {card['title']}"))
 
     if not items:
         log("沒事")
@@ -880,10 +1125,24 @@ def tick():
         # Linear 卡片：runner 自己更新（Codex 沒有 Linear MCP，文字裡給它 Linear CLI 也沒權限）
         if card_id and item.startswith("A."):
             linear_set_state(card_id, "In Progress")
+            # 之前被標「卡住」= 上一輪停在等回覆。現在有人回覆了、真的要開工，
+            # 拿掉這個標籤，不然卡片會一直看起來是壞的。
+            linear_labels(card_id, remove=[CFG.get("BLOCKED_LABEL")])
             linear_comment(card_id, "🤖 開始做了")
         # 執行層：rex 跑 Codex。codex exec 的輸出是純文字（不是 JSON），
         # 所以自己從裡面抓 RESULT / PR / SHOT。
-        raw = rex_codex(fill("work.md", ITEM=item, **app_vars(app)),
+        # 卡片內容要帶進去：Codex 沒有 Linear 存取權限，
+        # 拿不到描述和留言就會回 blocked（實測 OTT-375 就是這樣卡住的）。
+        item_for_prompt = item
+        if card_id:
+            full = next((c for c in todo_cards if c["id"] == card_id), None)
+            if full:
+                item_for_prompt = item + "\n\n" + format_card_for_prompt(full)
+                if full.get("_owner_reply"):
+                    item_for_prompt += (
+                        "\n\n**負責人已在 Discord 討論串回覆（照這份指示做）**：\n"
+                        + full["_owner_reply"])
+        raw = rex_codex(fill("work.md", ITEM=item_for_prompt, **app_vars(app)),
                         app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
                         tag=f"work-{app['key']}", thread_id=thread_id)
         result = extract_result(raw or "")
@@ -894,8 +1153,13 @@ def tick():
         pm = re.search(r"https://github\.com/\S+/pull/\d+", result)
         if pm:
             pr_url = pm.group(0)
-        failed = raw is None or "RESULT: failed" in result.lower()
-        blocked = "RESULT: blocked" in result.lower()
+        # 判斷成功／失敗／卡住，要看 raw（整段輸出）而不是 result：
+        # extract_result 會把 "RESULT: " 前綴剝掉，
+        # 對 result 做 `"RESULT: blocked" in result` 永遠是 False，
+        # blocked 就會被誤判成完成、卡片被推去 Done（實測 OTT-375 就是這樣）。
+        low = (raw or "").lower()
+        failed = raw is None or "result: failed" in low
+        blocked = "result: blocked" in low
         if failed:
             notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
@@ -940,7 +1204,9 @@ def tick():
 
 def release():
     lk = lock_or_exit()  # 跟 tick 共用鎖：模擬器、磁碟、建置工具不要同時搶
-    if dt.datetime.now().hour < int(CFG.get("RELEASE_HOUR", 21)):
+    # 允許用環境變數覆寫，方便測試（config.env 優先，環境變數只在有設時生效）
+    hour = int(os.environ.get("RELEASE_HOUR_OVERRIDE", CFG.get("RELEASE_HOUR", 21)))
+    if dt.datetime.now().hour < hour:
         return
     if not workspace_ready():
         return
@@ -951,7 +1217,17 @@ def release():
         if stamp.exists() and stamp.read_text().strip() == str(dt.date.today()):
             continue
         repo = app["repo_dir"]
-        subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", "main"])
+        # 磁碟斷線時 git fetch 會永遠卡住（不回來也不報錯），
+        # 整個 release 就停在那裡，lock 擋住後面所有 tick。
+        # 先探一次 repo，讀不到就跳過這個 app。
+        if not repo_reachable(app):
+            log(f"⚠️ 略過 {app['name']} 的發版：repo 讀不到（磁碟可能斷線）")
+            continue
+        try:
+            subprocess.run(["git", "-C", repo, "fetch", "-q", "origin", "main"], timeout=120)
+        except subprocess.TimeoutExpired:
+            log(f"⚠️ {app['name']}：git fetch 逾時 120s，跳過這個 app")
+            continue
         head = subprocess.run(["git", "-C", repo, "rev-parse", "origin/main"],
                               capture_output=True, text=True).stdout.strip()
         last_file = STATE / f"{key}.last_release"
