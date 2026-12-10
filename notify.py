@@ -188,6 +188,9 @@ def notify(text, channel=None, token=None):
 def notify_thread(text, thread_id):
     """把文字貼到某個討論串。失敗只記錄。
 
+    回傳訊息 id（成功）或 None——上傳截圖時要 reply 到這則訊息，
+    這樣「完成」與截圖合成一個通知，不會響兩次。
+
     為什麼沒有 thread_id 時不退回頻道：退回頻道會讓每張卡的進度都混在主頻道，
     Sammy 在 3mi-dev 看到的是一坨雜訊，而不是每張卡各自的討論串。
     拿不到 thread_id 應該是「沒有討論串」而不是「貼到別的地方」。
@@ -195,13 +198,16 @@ def notify_thread(text, thread_id):
     import runner
     if not thread_id:
         runner.log(f"Discord 討論串訊息略過（沒有討論串 ID）：{text[:60]}")
-        return False
+        return None
     code, body = _api("POST", f"/channels/{thread_id}/messages", {"content": text[:1900]})
     if code in (200, 201):
         runner.log(f"Discord 討論串訊息已送出：{text[:60]}")
-        return True
+        try:
+            return json.loads(body).get("id")
+        except Exception:
+            return None
     runner.log(f"Discord 討論串訊息失敗 HTTP {code}：{body[:120]}")
-    return False
+    return None
 
 
 def thread_has_marker(thread_id, marker, limit=50):
@@ -271,7 +277,7 @@ def latest_thread_reply(thread_id, marker, limit=50):
     return None, None
 
 
-def upload_images(files, thread_id, text=""):
+def upload_images(files, thread_id, text="", reply_to=None):
     """把圖片直接上傳到 Discord 討論串。
 
     為什麼不用 GitHub raw URL：Sammy 的 repo 是 private，
@@ -279,7 +285,7 @@ def upload_images(files, thread_id, text=""):
     所以 PR 裡的圖 GitHub 自己看得到，Discord 裡看不到。
     直接上傳到 Discord 才看得到。
 
-    用法：files = ["a.png", "b.png"]
+    用法：files = ["a.png", "b.png"]，可選 reply_to=<message id> 讓圖接在某則回報下面。
     """
     import runner
     if not thread_id or not files:
@@ -288,7 +294,12 @@ def upload_images(files, thread_id, text=""):
     if not token:
         runner.log("Discord 上傳略過：沒有 token")
         return False
-    payload = json.dumps({"content": text[:1900]}) if text else json.dumps({})
+    body_payload = {}
+    if text:
+        body_payload["content"] = text[:1900]
+    if reply_to:
+        body_payload["message_reference"] = {"message_id": str(reply_to)}
+    payload = json.dumps(body_payload) if body_payload else json.dumps({})
     cmd = ["curl", "-s", "-o", "-", "-w", "\n%{http_code}", "-X", "POST",
            f"{API}/channels/{thread_id}/messages",
            "-H", f"Authorization: Bot {token}",

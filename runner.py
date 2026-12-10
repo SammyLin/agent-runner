@@ -96,6 +96,69 @@ def remember_thread(app, card_id, thread_id):
     f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _claude_credential_ready(env, timeout=90):
+    """Claude Code 現在能不能真的跑。
+
+    為什麼不用 env 變數：CLAUDE_CODE_OAUTH_TOKEN 是**短效 access token**
+    （實測有效約 20 分鐘），放在 env 裡會過期，而且會**擋住 CLI 自動 refresh**
+    ——CLI 只會拿 env 裡那個死掉的 token，於是 401 token_revoked。
+    正確做法是**把 env 變數拿掉**，讓 CLI 走 ~/.claude/.credentials.json，
+    那裡有 accessToken + refreshToken，CLI 會自己換新。
+
+    但 credentials.json 也可能是舊的（實測 12/8 那份就過期了，
+    而 `claude auth status` 還說 loggedIn: true）。所以實際跑一次最小 prompt
+    來確認，不靠猜。
+
+    回傳 (能不能用, 失敗原因)
+    """
+    # 拿掉短效 token 讓 CLI 走 credentials.json
+    env = {k: v for k, v in env.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    try:
+        p = subprocess.run(["claude", "-p", "--permission-mode", "bypassPermissions",
+                            "--output-format", "text", "回 OK 兩個字"],
+                           capture_output=True, text=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "claude -p 逾時"
+    except Exception as e:
+        return False, f"claude -p 失敗：{e}"
+    out = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    if p.returncode == 0 and out:
+        return True, ""
+    blob = (out + " " + err).lower()
+    if "revoked" in blob or "authenticat" in blob:
+        return False, "憑證無效（token revoked），需要重新登入"
+    return False, (err or out)[:120]
+
+
+def _claude_quota_exhausted(raw):
+    """這段輸出是不是「Claude 額度用完了」。
+
+    額度用完要換別的 agent（Codex）繼續做，不能當成失敗。
+
+    判定要嚴，不要用寬鬆的子字串：
+    寬鬆比對會誤判 —— 輸出裡只要出現「rate limit」三個字（例如 agent 在寫
+    程式碼時提到 rate limiter，或 prompt 裡的說明文字）就會被當成額度用完，
+    於是每次都白跑一次 Codex。實測「normal output about rate limiter in code」
+    就会被寬鬆比對誤觸。
+    所以改成要求明確的額度用盡措辭。
+    """
+    blob = (raw or "").lower()
+    hits = (
+        "usage limit reached",
+        "limit reached",           # Claude Code 的額度訊息
+        "you have exceeded your quota",
+        "exceeded your quota",
+        "insufficient_quota",
+        "credit balance is too low",
+        "too many requests",       # 429
+        "429 too many",
+        "rate limit exceeded",     # 要整句，不是單獨三個字
+        "quota exceeded",
+    )
+    return any(h in blob for h in hits)
+
+
 def run_env():
     """launchd 不讀 shell 設定檔：SECRET_ENV_FILE 有設就 source 它，讓 claude、gh、建置工具拿得到金鑰。"""
     env = dict(os.environ)
@@ -110,10 +173,14 @@ def run_env():
     extra = [os.path.expanduser(p) for p in CFG.get("EXTRA_PATH", "").split(":") if p]
     env["PATH"] = ":".join(extra + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                                     "/usr/sbin", "/sbin", str(Path.home() / ".local/bin")])
-    # 工作 shell 的 CLAUDE_CODE_OAUTH_TOKEN 會蓋掉本機 OAuth 憑證，讓 claude -p 直接
-    # 401 token_revoked（而 claude auth status 還說已登入）。拿掉它就會走本機憑證。
+    # CLAUDE_CODE_OAUTH_TOKEN 是短效 access token（實測約 20 分鐘就過期），
+    # 放在 env 裡會過期，而且會擋住 CLI 自動 refresh（CLI 只拿 env 那個死掉的
+    # token → 401 token_revoked）。拿掉它，讓 CLI 走 ~/.claude/.credentials.json，
+    # 那裡有 refreshToken，CLI 會自己換新。
+    # credentials.json 也要是新的：實測 12/8 那份就過期了，而
+    # `claude auth status` 還說 loggedIn: true —— 不能靠它判斷。
     if env.pop("CLAUDE_CODE_OAUTH_TOKEN", None):
-        log("已移除環境變數 CLAUDE_CODE_OAUTH_TOKEN，改用本機 OAuth 憑證")
+        log("已移除短效環境變數 CLAUDE_CODE_OAUTH_TOKEN，改用本機憑證（含 refresh token）")
     return env
 
 
@@ -501,10 +568,11 @@ def summarize_codex(chunk):
 
 
 def rex_cleanup_old_blocks(session_label):
-    """關掉上一輪留下的 codex block，避免 rex 視窗愈開愈多。
+    """關掉上一輪留下的 codex/claude block，避免 rex 視窗愈開愈多。
 
-    每輪都新開一個 block 看得見 codex 做事，但不清掉的話幾輪之後
+    每輪都新開一個 block 看得見 agent 做事，但不清掉的話幾輪之後
     rex 的 session 會塞滿空視窗，負責人反而找不到當前那一輪。
+    2026-12-10 換成 claude 後，舊的 "codex " block 也要一起收掉。
     """
     try:
         out = subprocess.run(["rex", "api", "call", "-s", session_label, "session.list_blocks"],
@@ -514,7 +582,7 @@ def rex_cleanup_old_blocks(session_label):
         return
     for b in (data.get("blocks") or []):
         label = b.get("label") or ""
-        if not label.startswith("codex "):
+        if not (label.startswith("codex ") or label.startswith("claude ")):
             continue
         bid = b.get("block_id")
         if not bid:
@@ -523,6 +591,111 @@ def rex_cleanup_old_blocks(session_label):
                         json.dumps({"block_id": bid})],
                        capture_output=True, text=True, timeout=30)
         log(f"  已關掉舊的 rex block：{label}")
+
+
+def rex_claude(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
+    """透過 rex 跑 Claude Code 做事；額度用完就自動改跑 Codex。
+
+    為什麼從 codex 換成 claude（2026-12-10 Sammy 的指示）：
+    - Claude Code 已經能登入、可用（Claude Max 訂閱）
+    - 負責人想直接在手機的 Claude Code app 看到開發過程
+
+    為什麼走 rex：rex 是本機的終端多工器，負責人在 REX 裡看得到每個 block、
+    可以直接 intervene。
+
+    為什麼輸出寫檔：rex run 跑完就結束，stdout 只剩 block id，
+    抓不到 claude 的對話與結論。所以把輸出導進檔案，runner 再讀。
+
+    claude -p 跟 codex exec 的差異（改的時候要注意）：
+    - codex: `codex exec --sandbox danger-full-access`
+    - claude: `claude -p --permission-mode bypassPermissions --output-format text`
+      permission-mode 用 bypassPermissions 才不會在非互動式下卡住問授權
+    - claude 的輸出不會自帶 RESULT: 前綴，要靠 prompt 明確要求（見 prompts/work.md）
+
+    額度備援（Sammy：「第一順位 Claude Code，額度不夠就跳 Codex」）：
+    額度用完不是失敗，是換人做。偵測到額度用盡就重跑一次，改用 codex。
+    """
+    LOGS.mkdir(exist_ok=True)
+    stamp = f"{dt.datetime.now():%Y%m%d-%H%M%S}"
+    out_file = LOGS / f"{stamp}-{tag}-claude.txt"
+    args = ["claude", "-p", "--permission-mode", "bypassPermissions",
+            "--output-format", "text"]
+    args += extra_args or []
+    args += [prompt]
+    inner = " ".join(shlex.quote(a) for a in args)
+    # tee 而不是 >：輸出同時進檔案（runner 要讀結論）也留在 rex 的終端機裡
+    # （負責人在 rex 看得到 claude 正在做什麼）。
+    # pipefail 一定要加：管線的 exit code 預設是最後一個指令（tee）的，
+    # 不加的話 claude 失敗也會回 0，runner 會以為成功。
+    guard = (f"cd {shlex.quote(str(workdir))} || exit 90; "
+             f"ls -d . >/dev/null 2>&1 || exit 91; ")
+    script = f"set -o pipefail; {guard}{inner} 2>&1 | tee {shlex.quote(str(out_file))}"
+    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
+           "--wait", "--keep-open", "--label", f"claude {tag}",
+           "--", "bash", "-lc", script]
+    stop_flag = threading.Event()
+    watcher = None
+    session_label = CFG.get("REX_SESSION", "agent-runner")
+    if thread_id:
+        rex_cleanup_old_blocks(session_label)
+        watcher = threading.Thread(target=_codex_progress,
+                                   args=(out_file, thread_id, stop_flag, tag), daemon=True)
+        watcher.start()
+    try:
+        p = subprocess.Popen(cmd, cwd=workdir, env=run_env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except Exception as e:
+        stop_flag.set()
+        log(f"[{tag}] rex 啟動失敗：{e}")
+        return None
+    stall_limit = int(CFG.get("REX_STALL_LIMIT_SEC", 900))
+    deadline = time.time() + timeout
+    killed_for_stall = False
+    last_size = -1
+    last_change = time.time()
+    while True:
+        try:
+            p.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if time.time() > deadline:
+            log(f"[{tag}] rex/claude 逾時 {timeout}s，殺掉")
+            p.kill()
+            killed_for_stall = True
+            break
+        try:
+            size = out_file.stat().st_size
+        except OSError:
+            size = 0
+        if size != last_size:
+            last_size = size
+            last_change = time.time()
+        elif time.time() - last_change > stall_limit:
+            log(f"[{tag}] rex/claude 卡住 {stall_limit}s，殺掉")
+            p.kill()
+            killed_for_stall = True
+            break
+        time.sleep(1)
+    stop_flag.set()
+    try:
+        out = p.stdout.read() if p.stdout else ""
+    except Exception:
+        out = ""
+    rc = p.returncode
+    log(f"[{tag}] rex/claude exit={rc} 輸出 {len(out)} 字 → {out_file.name}")
+    try:
+        raw = out_file.read_text(errors="replace")
+    except Exception:
+        raw = ""
+    if not raw.strip():
+        raw = out
+    # 額度用完 → 換 Codex 做，不要當成失敗
+    if _claude_quota_exhausted(raw):
+        log(f"[{tag}] Claude 額度用完，改用 Codex 接手")
+        return rex_codex(prompt, workdir, timeout, tag=tag, extra_args=extra_args,
+                         thread_id=thread_id)
+    return {"rc": rc, "raw": raw, "out_file": out_file, "killed_for_stall": killed_for_stall}
 
 
 def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
@@ -623,7 +796,9 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=No
     log(f"[{tag}] rex/codex exit={code} 輸出 {len(body)} 字 → {out_file.name}")
     if killed_for_stall:
         return None
-    return body
+    # 回傳 dict，跟 rex_claude 一致（介面不一致會讓 fallback 拿到字串就爆）
+    return {"rc": code, "raw": body, "out_file": out_file,
+            "killed_for_stall": killed_for_stall}
 
 
 def claude(prompt, model, timeout, schema=None, tools=None, tag="run"):
@@ -979,6 +1154,18 @@ def owner_user_id():
     從主頻道抓真人訊息的作者，不要寫死。
     """
     return CFG.get("DISCORD_OWNER_ID") or "598355002972700738"
+
+
+def owner_tag():
+    """負責人的 Discord mention 前綴（例如 `<@598355002972700738>`）。
+
+    為什麼要 tag：負責人在手機上只會收到被 mention 的訊息通知。
+    runner 的回報如果只是「貼在討論串裡」，他手機上不會亮通知，就等於沒回報。
+    所以「要他點頭」「完成」「失敗」這幾則一定要帶 tag。
+
+    只有需要他行動的回報才 tag：進行中的進度回報不 tag，否則每 3 分鐘響一次會被忽略。
+    """
+    return f"<@{owner_user_id()}> "
 
 
 def poll_state_file(app):
@@ -1358,9 +1545,10 @@ def tick():
             # 拿掉這個標籤，不然卡片會一直看起來是壞的。
             linear_labels(card_id, remove=[CFG.get("BLOCKED_LABEL")])
             linear_comment(card_id, "🤖 開始做了")
-        # 執行層：rex 跑 Codex。codex exec 的輸出是純文字（不是 JSON），
+        # 執行層：rex 跑 Claude Code（2026-12-10 從 codex 換成 claude）。
+        # claude -p 的輸出是純文字（--output-format text），不是 JSON，
         # 所以自己從裡面抓 RESULT / PR / SHOT。
-        # 卡片內容要帶進去：Codex 沒有 Linear 存取權限，
+        # 卡片內容要帶進去：claude 沒有 Linear 存取權限，
         # 拿不到描述和留言就會回 blocked（實測 OTT-375 就是這樣卡住的）。
         item_for_prompt = item
         if card_id:
@@ -1372,10 +1560,11 @@ def tick():
                         "\n\n**負責人已在 Discord 討論串回覆（這是已拍板的決定，照這份指示做，"
                         "不要再拿同一個問題回來問）**：\n"
                         + full["_owner_reply"])
-        raw = rex_codex(fill("work.md", ITEM=item_for_prompt, **app_vars(app)),
-                        app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
-                        tag=f"work-{app['key']}", thread_id=thread_id)
-        result = extract_result(raw or "")
+        run = rex_claude(fill("work.md", ITEM=item_for_prompt, **app_vars(app)),
+                         app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
+                         tag=f"work-{app['key']}", thread_id=thread_id)
+        raw = (run or {}).get("raw") or ""
+        result = extract_result(raw)
         last = (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300]
         log("  " + last)
         # RESULT 裡有 PR 連結就一起回報
@@ -1401,15 +1590,17 @@ def tick():
         if last_result.startswith("result: pr"):
             blocked = False
         log(f"  判定：{last_result[:60] or '(沒有 RESULT 行)'}")
+        # reply_to：截圖要接在這一輪的回報訊息下面（避免多一則通知）
+        reply_to = None
         if failed:
-            notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
+            reply_to = notify_thread(f"{owner_tag()}⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
                 linear_labels(card_id, add=[CFG["BLOCKED_LABEL"]])
                 linear_set_state(card_id, "Todo")
                 linear_comment(card_id, "🤖 這次沒做完，已退回 Todo 等下次接手")
         elif blocked:
             # 做到決策關卡就停：等人點頭，不越關。
-            notify_thread(f"⏸️ 等負責人點頭：{app['name']} — {item}\n{last}", thread_id)
+            reply_to = notify_thread(f"{owner_tag()}⏸️ 等負責人點頭：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
                 # blocked = 還沒做完，不能標「待審」：
                 # 「待審」是「PR 開了等人看」的意思，而這裡根本沒有 PR。
@@ -1431,7 +1622,7 @@ def tick():
                 log(f"  {card_id} 已被擋 {int(prev) + 1} 次")
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
-            notify_thread(f"✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
+            reply_to = notify_thread(f"{owner_tag()}✅ 完成：{app['name']} — {item}\n{last}{tail}", thread_id)
             if card_id:
                 linear_labels(card_id, add=[CFG["REVIEW_LABEL"]])
                 # PR 開了就要進 In Review，卡留在 In Progress 會看起來像還在跑
@@ -1446,7 +1637,19 @@ def tick():
                         save_block_state(app, bs)
         # 截圖直接上傳到 Discord（private repo 的 GitHub raw 連結在 Discord 看得到，
         # 但沒權限的人看到的是 404）
-        shots = re.findall(r"^SHOT:\s*(\S+)", result, flags=re.M)
+        #
+        # 抓 raw 不抓 result：agent 依 prompt 規定把 SHOT: 印在 RESULT: **之前**，
+        # 而 extract_result() 只截「RESULT: 那行到空行／下一個 SHOT:」之間的內容，
+        # 所以 SHOT 行不在 result 裡 —— 改成抓 result 就等於永遠抓不到圖
+        # （實測 2026-12-10 一張圖都沒上傳成功）。
+        shots = re.findall(r"^SHOT:\s*(\S+)", raw or "", flags=re.M)
+        # agent 的輸出會整段重複一次（prompt 回顯 + 最終回覆），去重但保留順序
+        seen_shot, shot_list = set(), []
+        for s in shots:
+            if s not in seen_shot:
+                seen_shot.add(s)
+                shot_list.append(s)
+        shots = shot_list
         if shots and thread_id:
             shot_files = []
             for s in shots:
@@ -1458,7 +1661,10 @@ def tick():
                 else:
                     log(f"  找不到截圖：{s}")
             if shot_files:
-                notify_mod.upload_images(shot_files, thread_id, "🖼 截圖")
+                # 截圖接在「完成/失敗」那則訊息下面，並帶 tag：
+                # 負責人要在手機上直接看到圖，不是要一條 GitHub 連結。
+                notify_mod.upload_images(shot_files, thread_id,
+                                        f"{owner_tag()}🖼 截圖", reply_to=reply_to)
 
 
 
