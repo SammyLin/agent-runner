@@ -84,6 +84,41 @@ def thread_for(app, card_id):
         return None
 
 
+def card_of_pr(pr_number, app=None):
+    """反查某個 PR 是哪張卡的。查不到回 None。
+
+    為什麼需要：手動合併 PR 的時候（人或 agent 在對話裡直接下指令），
+    最容易出錯的就是把別張卡的 PR 合進來。
+    合併前先用這個反查，確認 PR 標題/分支對應的卡，
+    再確認那張卡的討論串是不是就是自己所在的那個。
+    """
+    try:
+        out = subprocess.run(["gh", "pr", "view", str(pr_number), "--json", "title,headRefName,body"],
+                             capture_output=True, text=True, timeout=60).stdout
+        data = json.loads(out)
+    except Exception:
+        return None
+    blob = " ".join([data.get("title") or "", data.get("headRefName") or "", data.get("body") or ""])
+    m = re.search(r"OTT-\d+", blob, flags=re.I)
+    return m.group(0).upper() if m else None
+
+
+def thread_card_id(thread_id):
+    """反查這個討論串是哪張卡的。查不到回 None。
+
+    為什麼需要反查：討論串→卡號的對應只有一個方向存（card → thread），
+    但開工前要確認「我現在這個討論串是不是這張卡的」，
+    方向相反，所以要反查。查不到代表這是還沒綁卡的討論串。
+    """
+    f = STATE / "all.threads.json"
+    if not f.exists():
+        return None
+    try:
+        return (json.loads(f.read_text()) or {}).get(str(thread_id))
+    except Exception:
+        return None
+
+
 def remember_thread(app, card_id, thread_id):
     """記住這張卡對應的 Discord 討論串，下次 tick 直接回同一個串。"""
     f = _thread_file(app)
@@ -94,6 +129,15 @@ def remember_thread(app, card_id, thread_id):
         data = {}
     data[card_id] = thread_id
     f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    # 反向表：thread → card。開工前要確認「我這個討論串是哪張卡的」，
+    # 方向相反所以要另存一份。
+    rev_file = STATE / "all.threads.json"
+    try:
+        rev = json.loads(rev_file.read_text()) if rev_file.exists() else {}
+    except Exception:
+        rev = {}
+    rev[str(thread_id)] = card_id
+    rev_file.write_text(json.dumps(rev, ensure_ascii=False, indent=2))
 
 
 def _claude_credential_ready(env, timeout=90):
@@ -567,6 +611,18 @@ def summarize_codex(chunk):
     return cmd[:180]
 
 
+def rex_session_for(card_id):
+    """每張卡一個 rex session。
+
+    為什麼要分開（2026-12-10 Sammy 的指示：「確定是哪一個討論串工作，
+    這樣才能對應 rex」）：共用一個 session 的話，同一個 app 的兩張卡會互相
+    蓋掉對方的 block，負責人在 rex 裡根本分不出哪個 block 是哪張卡的。
+    session 名稱帶卡號 → 對應關係看名字就知道。
+    """
+    base = CFG.get("REX_SESSION", "agent-runner")
+    return f"{base}-{card_id.lower()}" if card_id else base
+
+
 def rex_cleanup_old_blocks(session_label):
     """關掉上一輪留下的 codex/claude block，避免 rex 視窗愈開愈多。
 
@@ -593,7 +649,8 @@ def rex_cleanup_old_blocks(session_label):
         log(f"  已關掉舊的 rex block：{label}")
 
 
-def rex_claude(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
+def rex_claude(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None,
+               card_id=None):
     """透過 rex 跑 Claude Code 做事；額度用完就自動改跑 Codex。
 
     為什麼從 codex 換成 claude（2026-12-10 Sammy 的指示）：
@@ -630,12 +687,13 @@ def rex_claude(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=N
     guard = (f"cd {shlex.quote(str(workdir))} || exit 90; "
              f"ls -d . >/dev/null 2>&1 || exit 91; ")
     script = f"set -o pipefail; {guard}{inner} 2>&1 | tee {shlex.quote(str(out_file))}"
-    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
+    session_name = rex_session_for(card_id)
+    cmd = ["rex", "run", "-s", session_name, "-c", str(workdir),
            "--wait", "--keep-open", "--label", f"claude {tag}",
            "--", "bash", "-lc", script]
     stop_flag = threading.Event()
     watcher = None
-    session_label = CFG.get("REX_SESSION", "agent-runner")
+    session_label = session_name
     if thread_id:
         rex_cleanup_old_blocks(session_label)
         watcher = threading.Thread(target=_codex_progress,
@@ -694,11 +752,12 @@ def rex_claude(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=N
     if _claude_quota_exhausted(raw):
         log(f"[{tag}] Claude 額度用完，改用 Codex 接手")
         return rex_codex(prompt, workdir, timeout, tag=tag, extra_args=extra_args,
-                         thread_id=thread_id)
+                         thread_id=thread_id, card_id=card_id)
     return {"rc": rc, "raw": raw, "out_file": out_file, "killed_for_stall": killed_for_stall}
 
 
-def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None):
+def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=None,
+              card_id=None):
     """透過 rex 跑 Codex 做事。
 
     為什麼走 rex：rex 是本機的終端多工器，負責人在 REX 裡看得到每個 block、
@@ -731,13 +790,14 @@ def rex_codex(prompt, workdir, timeout, tag="run", extra_args=None, thread_id=No
     script = f"set -o pipefail; {guard}{inner} 2>&1 | tee {shlex.quote(str(out_file))}"
     # -c 很重要：rex session 會沿用上一次的 cwd，不指定的話 codex 會跑在錯的目錄
     # --keep-open：block 結束後不關掉，負責人回頭還看得到 codex 做了什麼
-    cmd = ["rex", "run", "-s", CFG.get("REX_SESSION", "agent-runner"), "-c", str(workdir),
+    session_name = rex_session_for(card_id)
+    cmd = ["rex", "run", "-s", session_name, "-c", str(workdir),
            "--wait", "--keep-open", "--label", f"codex {tag}",
            "--", "bash", "-lc", script]
     # 進度回報：背景執行緒盯著輸出檔，有新動作就報到討論串
     stop_flag = threading.Event()
     watcher = None
-    session_label = CFG.get("REX_SESSION", "agent-runner")
+    session_label = session_name
     if thread_id:
         # 上一輪的 block 先關掉，rex 視窗不會愈開愈多
         rex_cleanup_old_blocks(session_label)
@@ -1537,6 +1597,18 @@ def tick():
                 thread_id = notify_mod.open_thread(f"{app['name']} {card_id}")
                 if thread_id:
                     remember_thread(app, card_id, thread_id)
+        # 討論串跟卡號一定要對得上才開工。
+        # 錯一次就出事：2026-12-10 有人在 OTT-460 的討論串裡，
+        # 把 OTT-459 的 PR 一起合了（459 的討論串是另一個串）。
+        # 所以這裡硬性檢查 —— 對不上就不開工、不回報，改回報到主頻道讓人知道。
+        if thread_id:
+            mapped = thread_card_id(thread_id)
+            if mapped and mapped != card_id:
+                log(f"  ⚠️ 討論串 {thread_id} 對應的是 {mapped}，不是 {card_id}，略過這張卡")
+                notify_thread(
+                    f"⚠️ 略過 {card_id}：這個討論串綁的是 {mapped}，"
+                    f"怕動到別張卡。{card_id} 應該在別的討論串。", thread_id)
+                continue
         notify_thread(f"🚀 開始做：{app['name']} — {item}", thread_id)
         # Linear 卡片：runner 自己更新（Codex 沒有 Linear MCP，文字裡給它 Linear CLI 也沒權限）
         if card_id and item.startswith("A."):
@@ -1560,9 +1632,12 @@ def tick():
                         "\n\n**負責人已在 Discord 討論串回覆（這是已拍板的決定，照這份指示做，"
                         "不要再拿同一個問題回來問）**：\n"
                         + full["_owner_reply"])
+        # tag 帶卡號：rex 視窗裡的 block 名稱要看得出是哪張卡，
+        # 對應到 Discord 討論串才找得到。
         run = rex_claude(fill("work.md", ITEM=item_for_prompt, **app_vars(app)),
                          app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
-                         tag=f"work-{app['key']}", thread_id=thread_id)
+                         tag=f"work-{app['key']}-{card_id or 'nocard'}",
+                         thread_id=thread_id, card_id=card_id)
         raw = (run or {}).get("raw") or ""
         result = extract_result(raw)
         last = (result.strip().splitlines() or ["(沒有輸出)"])[-1][:300]
