@@ -1337,8 +1337,19 @@ def tick():
         # 對 result 做 `"RESULT: blocked" in result` 永遠是 False，
         # blocked 就會被誤判成完成、卡片被推去 Done（實測 OTT-375 就是這樣）。
         low = (raw or "").lower()
-        failed = raw is None or "result: failed" in low
-        blocked = "result: blocked" in low
+        # blocked / failed 只能看「真正的那一行 RESULT」，不能全文比對。
+        # codex 的輸出會回顯 prompt 裡的教學文字（例如第 101 行就寫著
+        # 「然後以 `RESULT: blocked` 收尾」），全文比對會被這段說明誤觸，
+        # 明明開了 PR 卻被判成 blocked（實測 OTT-459）。
+        # 取決方式：找所有以 RESULT: 開頭的行，取最後一行（RESULT 規定在最後）。
+        result_lines = [ln.strip().lower() for ln in (raw or "").splitlines()
+                        if ln.strip().lower().startswith("result:")]
+        last_result = result_lines[-1] if result_lines else ""
+        blocked = last_result.startswith("result: blocked")
+        failed = raw is None or last_result.startswith("result: failed")
+        if last_result.startswith("result: pr"):
+            blocked = False
+        log(f"  判定：{last_result[:60] or '(沒有 RESULT 行)'}")
         if failed:
             notify_thread(f"⚠️ 失敗：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
@@ -1349,8 +1360,15 @@ def tick():
             # 做到決策關卡就停：等人點頭，不越關。
             notify_thread(f"⏸️ 等負責人點頭：{app['name']} — {item}\n{last}", thread_id)
             if card_id:
-                linear_labels(card_id, add=[CFG["BLOCKED_LABEL"], CFG["REVIEW_LABEL"]])
-                linear_set_state(card_id, "In Review")
+                # blocked = 還沒做完，不能標「待審」：
+                # 「待審」是「PR 開了等人看」的意思，而這裡根本沒有 PR。
+                # 標了會出兩個問題：
+                #   1. 下次 tick 看到「待審」就略過這張卡（見上方略過邏輯）→ 永遠不再接；
+                #   2. 卡片顯示 In Review，讓人以為有東西可以看，其實沒 PR。
+                # 所以 blocked 只標「卡住」，留在 Todo，等負責人回覆後重來。
+                linear_labels(card_id, add=[CFG["BLOCKED_LABEL"]],
+                              remove=[CFG.get("REVIEW_LABEL") or "待審"])
+                linear_set_state(card_id, "Todo")
                 linear_comment(card_id, "🤖 做到決策關卡停下來了，等你點頭")
         else:
             tail = f"\n📋 PR：{pr_url}" if pr_url else ""
