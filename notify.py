@@ -44,6 +44,102 @@ def _api(method, path, payload=None, token=None):
         return 0, body
 
 
+def create_poll(text, options, channel, duration_hours=72, token=None, question=None):
+    """在頻道開一則投票（Discord 原生 poll = 對話框裡的按鈕）。
+
+    為什麼用 poll 而不是 message component 按鈕：
+    - component 按鈕的點擊是 INTERACTION 事件，必須有一個活著的 gateway 連線
+      去接（Discord 也需要設定 Interactions Endpoint URL）。
+      runner 是每 20 分鐘跑一次的無狀態腳本，沒有 gateway；
+      而「普烏」這隻 bot 的 gateway 連線已經被 Hermes 佔著，
+      runner 再開一條會互踢（同 token 只能一個 IDENTIFY）。
+    - poll 的票可以直接用 REST 讀回來（GET /polls/<msg>/answers/<n>），
+      runner 下一輪 tick 就讀得到，不需要任何常駐連線。
+
+    回傳 (message_id, answer_ids)；失敗回 (None, None)。
+    """
+    import runner
+    channel = channel or _cfg("DISCORD_NOTIFY_CHANNEL")
+    if not channel or not options:
+        return None, None
+    answers = []
+    for opt in options[:10]:
+        answers.append({"text": opt, "poll_media": {"text": opt}})
+    payload = {
+        "content": text,
+        "poll": {
+            "question": {"text": (question or (text or "").split("\n")[0])[:300]},
+            "answers": answers,
+            "duration": int(duration_hours),
+            "allow_multiselect": False,
+        },
+    }
+    code, body = _api("POST", f"/channels/{channel}/messages", payload, token)
+    try:
+        data = json.loads(body)
+    except Exception:
+        data = {}
+    if code in (200, 201) and data.get("id"):
+        ids = {}
+        for a in ((data.get("poll") or {}).get("answers") or []):
+            if a.get("answer_id") is not None:
+                ids[str(a["answer_id"])] = (a.get("poll_media") or {}).get("text") or ""
+        runner.log(f"Discord 投票已建立（{len(ids)} 個選項，message {data['id']}）")
+        return data["id"], ids
+    runner.log(f"Discord 投票建立失敗 HTTP {code}：{body[:150]}")
+    return None, None
+
+
+def find_poll_messages(channel, token=None, limit=30):
+    """找出頻道裡所有的投票訊息：回傳 [(message_id, {answer_id: 選項文字})]。"""
+    import runner
+    channel = channel or _cfg("DISCORD_NOTIFY_CHANNEL")
+    code, body = _api("GET", f"/channels/{channel}/messages?limit={limit}", None, token)
+    try:
+        msgs = json.loads(body)
+    except Exception:
+        msgs = []
+    if not isinstance(msgs, list):
+        return []
+    out = []
+    for m in msgs:
+        poll = m.get("poll") or {}
+        if not poll.get("answers"):
+            continue
+        ids = {}
+        for a in poll.get("answers") or []:
+            if a.get("answer_id") is not None:
+                ids[str(a["answer_id"])] = (a.get("poll_media") or {}).get("text") or ""
+        out.append((m.get("id"), ids))
+    return out
+
+
+def poll_votes(message_id, answer_ids, channel, token=None):
+    """讀某則投票的票：回傳 {選項文字: [投票者 user id]}。
+
+    只回傳投票者清單，runner 端再篩「是不是負責人投的」。
+    """
+    import runner
+    channel = channel or _cfg("DISCORD_NOTIFY_CHANNEL")
+    out = {}
+    for aid, label in (answer_ids or {}).items():
+        code, body = _api(
+            "GET",
+            f"/channels/{channel}/polls/{message_id}/answers/{aid}",
+            None, token)
+        try:
+            data = json.loads(body)
+        except Exception:
+            data = {}
+        voters = []
+        for u in (data.get("users") or []):
+            uid = u.get("id") if isinstance(u, dict) else u
+            if uid:
+                voters.append(str(uid))
+        out[label] = voters
+    return out
+
+
 def open_thread(title, channel=None, token=None):
     """在頻道開一個討論串，回傳 thread_id（失敗回 None）。"""
     import runner

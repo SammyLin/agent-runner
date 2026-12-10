@@ -925,6 +925,41 @@ def save_gate_state(app, data):
 
 
 GATE_MARKER = "⏸️ 這張卡有要你先決定的東西"
+GATE_POLL_MARKER = "🎛️ 這題等你按一下"
+
+
+def owner_user_id():
+    """負責人（真人）的 Discord user id。
+
+    投票是任何人都能按的，所以讀票時要篩「只有負責人投的才算拍板」。
+    從主頻道抓真人訊息的作者，不要寫死。
+    """
+    return CFG.get("DISCORD_OWNER_ID") or "598355002972700738"
+
+
+def poll_state_file(app):
+    return STATE / f"{app['key']}.polls.json"
+
+
+def load_poll_state(app):
+    f = poll_state_file(app)
+    if not f.exists():
+        return {}
+    try:
+        return json.loads(f.read_text()) or {}
+    except Exception:
+        return {}
+
+
+def save_poll_state(app, data):
+    f = poll_state_file(app)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _question_sounds_like_decision(q):
+    """這句話看起來像是要人拍板的問題嗎？"""
+    return bool(re.search(r"(要不要|要不要|該不該|需不需要|要.{0,6}嗎|？|\?|哪個|怎麼|如何|請教|拍板|決定|先問|問負責人)", q))
 
 
 def extract_open_questions(card):
@@ -933,32 +968,142 @@ def extract_open_questions(card):
     為什麼需要：只在討論串貼「這張卡有決策關卡」＝回報沒用。
     負責人看到的是「原因：卡上有「待確認」項目」，但要回什麼？
     把那幾條原文抓出來貼上去，負責人才有東西可以逐條回覆。
+
+    策略（卡片格式很多種，實測四種）：
+      1. 先找出所有「關鍵字標題行」：行內去除粗體/井號/括號說明後，
+         剩下的正好是關鍵字（待確認／待決定／待討論／待查證）。
+         OTT-459 是 `## 待確認`、OTT-280 是 `**待決定**（開工前要問負責人）`。
+      2. 標題行之後的內容就是候選清單，直到遇到下一個粗體/井號標題。
+      3. 候選清單再用「像不像要人拍板」過濾 —— 否則會把整個「要做什麼」
+         的工作清單也抓進來（那不是要你決定的，是照做）。
     """
     text = (card.get("description") or "")
     heads = ["待確認", "待決定", "待討論", "待查證"]
     lines = text.splitlines()
-    picked, grabbing = [], False
-    for line in lines:
-        stripped = line.strip()
-        # 標題行：## 待確認 / **待確認**
-        norm = stripped.strip("#* ").strip()
-        if any(norm.startswith(h) for h in heads) and len(norm) <= len(max(heads)) + 6:
-            grabbing = True
-            continue
-        if grabbing:
-            # 遇到下一個標題就停
+
+    # 找關鍵字標題行的位置
+    head_idx = []
+    for i, line in enumerate(lines):
+        # 先把所有粗體標記拿掉，再去掉井號與空白。
+        # 注意：不能只用 strip("#* ") —— 那只會去掉頭尾的星號，
+        # `**待決定**（…）` 會變成 `待決定**（…）`，中段的 ** 還在，
+        # 判斷「標題行」就會失效（OTT-280 的待決定區塊因此抓不到）。
+        norm = line.strip().replace("*", "").strip().lstrip("#").strip()
+        for h in heads:
+            if norm.startswith(h):
+                rest = norm[len(h):].strip()
+                rest = rest.split("（")[0].split("(")[0].strip()
+                if rest == "":
+                    head_idx.append(i)
+                    break
+
+    if not head_idx:
+        return []
+
+    picked = []
+    for hi in head_idx:
+        grabbing = False
+        for line in lines[hi + 1:]:
+            stripped = line.strip()
+            # 遇到下一個標題（粗體或井號）就停
+            if stripped.startswith("**") and stripped.endswith("**"):
+                break
             if stripped.startswith("#"):
-                grabbing = False
-                continue
-            if stripped.startswith("* ") or stripped.startswith("- "):
-                body = stripped[2:].strip()
-                if body:
-                    picked.append(body)
-            elif stripped and not stripped.startswith(">"):
-                # 非條列的說明句也帶上（很短才帶，避免整段搬過去）
-                if len(stripped) <= 60 and not stripped.endswith("："):
-                    picked.append(stripped)
-    return picked[:8]
+                break
+            if not grabbing:
+                # 第一個非空行必須是條列或編號，才算進入清單
+                if not stripped:
+                    continue
+                if re.match(r"^\d+[.)]\s+\S", stripped) or stripped.startswith(("* ", "- ")):
+                    grabbing = True
+                else:
+                    break
+            if re.match(r"^\d+[.)]\s+\S", stripped):
+                picked.append(re.sub(r"^\d+[.)]\s+", "", stripped).strip())
+            elif stripped.startswith("* ") or stripped.startswith("- "):
+                picked.append(stripped[2:].strip())
+            elif stripped and not stripped.startswith(">") and len(stripped) <= 60:
+                picked.append(stripped)
+
+    # 去重 + 只留看起來要人拍板的
+    seen, out = set(), []
+    for q in picked:
+        q = re.sub(r"^#+\s*", "", q).strip()
+        if not q or q in seen:
+            continue
+        seen.add(q)
+        if _question_sounds_like_decision(q):
+            out.append(q)
+    return out[:8]
+
+
+def poll_decision(app, card, tid, questions):
+    """在討論串開投票問決策，讀回負責人投的選項。
+
+    為什麼是投票不是 component 按鈕：
+    component 按鈕的點擊要有一條活著的 gateway 去接 INTERACTION，
+    runner 是無狀態腳本沒有 gateway，而「普烏」這隻 bot 的 gateway
+    已被 Hermes 佔著（同一 token 不能兩條 IDENTIFY，會互踢）。
+    Discord 原生 poll 的票可以用 REST 讀回來（GET /polls/<msg>/answers/<n>），
+    下一輪 tick 就讀得到 —— 按下去就算數，不需要任何常駐連線。
+
+    回傳 (選項文字, 有沒有票)。
+    """
+    polls = load_poll_state(app)
+    rec = polls.get(card["id"]) or {}
+    mid = rec.get("message_id")
+    answer_ids = rec.get("answer_ids") or {}
+
+    def _read_votes(mid_, ids_):
+        votes = notify_mod.poll_votes(mid_, ids_, tid)
+        owner = str(owner_user_id())
+        for label, voters in votes.items():
+            if owner in [str(v) for v in voters]:
+                return label, True
+        return "", False
+
+    # 已經有投票 → 先讀票
+    if mid and answer_ids:
+        return _read_votes(mid, answer_ids)
+
+    # 還沒投票 → 開一則
+    if not questions:
+        return "", False
+    # 防止重複開投票：poll state 檔遺失（手動清掉、換版本、搬機器）時，
+    # 討論串裡可能已經有一則投票了。再開一則 = Sammy 看到兩個一樣的按鈕，
+    # 按了舊的那則新程式又讀不到（state 記的是新的那則）。
+    existing = notify_mod.find_poll_messages(tid)
+    if existing:
+        mid, answer_ids = existing[-1]
+        polls[card["id"]] = {
+            "message_id": mid,
+            "answer_ids": answer_ids,
+            "questions": questions,
+            "asked_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        save_poll_state(app, polls)
+        log(f"🎛️ {card['id']} 討論串裡已有投票（message {mid}），沿用不重開")
+        return _read_votes(mid, answer_ids)
+    options = ["照卡上寫的做法", "照上面 codex 的建議做", "先不要做，我要自己改需求"]
+    header = (f"{GATE_POLL_MARKER}｜**{card['title']}**\n"
+              f"Linear：{card.get('url') or ''}\n"
+              f"要你拍板的是這題（下面那則投票）：\n"
+              + "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1)))
+    # poll 的 question 欄位只放短標題 —— 內容再長 Discord 也只顯示一行，
+    # 塞整段標題會變成同樣的話出現兩次。細節放在 content。
+    mid, answer_ids = notify_mod.create_poll(
+        header, options, tid, question=f"要照哪個做法？｜{card['title'][:80]}")
+    if not mid:
+        return "", False
+    polls[card["id"]] = {
+        "message_id": mid,
+        "answer_ids": answer_ids,
+        "questions": questions,
+        "asked_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    save_poll_state(app, polls)
+    log(f"🎛️ {card['id']} 已在討論串開投票等負責人按（message {mid}）")
+    return "", False
 
 
 def handle_decision_gate(app, card, why, todo_cards):
@@ -981,7 +1126,7 @@ def handle_decision_gate(app, card, why, todo_cards):
         if tid:
             remember_thread(app, cid, tid)
 
-    # 1. 負責人已經在討論串回覆了嗎？
+    # 1. 負責人已經在討論串回覆了嗎？（文字回覆優先）
     reply = ""
     if tid:
         reply, _ts = notify_mod.latest_thread_reply(tid, GATE_MARKER)
@@ -991,6 +1136,28 @@ def handle_decision_gate(app, card, why, todo_cards):
         save_gate_state(app, gates)
         log(f"✅ {cid} 的關卡有人回覆了（{reply[:40]}），繼續做")
         return True, reply
+
+    # 1b. 負責人按了投票嗎？（投票 = 一次點擊就完成拍板）
+    questions = extract_open_questions(card)
+    if tid and questions:
+        choice, voted = poll_decision(app, card, tid, questions)
+        if voted:
+            # 「先不要做」不是拍板，是叫停：清掉投票紀錄、維持關卡，
+            # 下次 tick 重新開一則新的投票等真正的指示。
+            if choice.startswith("先不要做"):
+                polls = load_poll_state(app)
+                polls.pop(cid, None)
+                save_poll_state(app, polls)
+                log(f"⏸️ {cid} 投票結果是「先不要做」，維持關卡等新指示")
+                return False, ""
+            gates = load_gate_state(app)
+            gates.pop(cid, None)
+            save_gate_state(app, gates)
+            polls = load_poll_state(app)
+            polls.pop(cid, None)
+            save_poll_state(app, polls)
+            log(f"✅ {cid} 的關卡投票結果：{choice}，繼續做")
+            return True, f"負責人在 Discord 投票選擇：{choice}"
 
     # 2. 還沒問過 → 開串問一次
     # 「問過沒」以討論串實際內容為準，不只看 state 檔：
@@ -1005,7 +1172,6 @@ def handle_decision_gate(app, card, why, todo_cards):
         gates[cid] = {"why": why, "asked_at": dt.datetime.now().isoformat(timespec="seconds")}
         save_gate_state(app, gates)
         if tid:
-            questions = extract_open_questions(card)
             qtext = ""
             if questions:
                 qtext = ("\n\n**卡上列了這些要你決定的項目，逐條回覆就好：**\n"
