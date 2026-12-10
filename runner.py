@@ -1084,7 +1084,7 @@ def poll_decision(app, card, tid, questions):
         save_poll_state(app, polls)
         log(f"🎛️ {card['id']} 討論串裡已有投票（message {mid}），沿用不重開")
         return _read_votes(mid, answer_ids)
-    options = ["照卡上寫的做法", "照上面 codex 的建議做", "先不要做，我要自己改需求"]
+    options = ["照卡上寫的做法（細節我決定）", "照 codex 的建議做（細節見上）", "先不要做，我要自己改需求"]
     header = (f"{GATE_POLL_MARKER}｜**{card['title']}**\n"
               f"Linear：{card.get('url') or ''}\n"
               f"要你拍板的是這題（下面那則投票）：\n"
@@ -1157,6 +1157,18 @@ def handle_decision_gate(app, card, why, todo_cards):
             polls.pop(cid, None)
             save_poll_state(app, polls)
             log(f"✅ {cid} 的關卡投票結果：{choice}，繼續做")
+            if choice.startswith("照卡上寫"):
+                return True, ("負責人在 Discord 投票選擇：照卡上寫的做法。"
+                              "卡片上列的待確認項目已拍板，照做。"
+                              "實作層的細節（畫面、文案、預設值、價格怎麼顯示）"
+                              "由你自行決定合理做法，並在 PR 說明裡寫下你的假設與理由，"
+                              "不要為這些再回頭問負責人。")
+            if choice.startswith("照 codex"):
+                return True, ("負責人在 Discord 投票選擇：照 codex 的建議做。"
+                              "卡片上列的待確認項目已拍板，照做。"
+                              "實作層的細節由你自行決定合理做法，"
+                              "並在 PR 說明裡寫下你的假設與理由，"
+                              "不要為這些再回頭問負責人。")
             return True, f"負責人在 Discord 投票選擇：{choice}"
 
     # 2. 還沒問過 → 開串問一次
@@ -1306,7 +1318,8 @@ def tick():
                 item_for_prompt = item + "\n\n" + format_card_for_prompt(full)
                 if full.get("_owner_reply"):
                     item_for_prompt += (
-                        "\n\n**負責人已在 Discord 討論串回覆（照這份指示做）**：\n"
+                        "\n\n**負責人已在 Discord 討論串回覆（這是已拍板的決定，照這份指示做，"
+                        "不要再拿同一個問題回來問）**：\n"
                         + full["_owner_reply"])
         raw = rex_codex(fill("work.md", ITEM=item_for_prompt, **app_vars(app)),
                         app["repo_dir"], int(CFG["WORK_TIMEOUT_SEC"]),
